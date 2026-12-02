@@ -152,6 +152,8 @@ assert len(_re.findall(r"\S+", "नमस्ते दुनिया में 
 
 # --- longctx: ground-truth sanity (codes appear exactly once, in order) ---
 for t in L.SUITES["longctx"]:
+    if t["longctx"]["kind"] != "retrieval":
+        continue
     needles = [ln for ln in t["prompt"].split("\n") if ln.startswith("MAGIC CODE:")]
     codes = [ln.split("MAGIC CODE: ")[1].split(" ")[0] for ln in needles]
     assert len(needles) == len(set(needles)), t["id"]
@@ -476,16 +478,14 @@ assert not L.retryable_status(404) and not L.retryable_status(422)
 assert L.retryable_status(408) and L.retryable_status(429)
 assert L.retryable_status(500) and L.retryable_status(503)
 
-# --- longctx: token-based sizing, 128k-window fit, and the context gate ------
+# --- longctx: ~100k prompt sizing, 128k-window fit, and context boundaries ---
 _lc = {t["id"]: t for t in L.SUITES["longctx"]}
 assert all(t.get("min_context_tokens") for t in _lc.values())
-# the conservative divisor (3.8) must never understate what chars//4 claims
 for _id, _t in _lc.items():
     assert _t["min_context_tokens"] >= len(_t["prompt"]) // 4, _id
-# top tier + an explicit 4096-token output budget fits these windows
-_heavy = _lc["longctx/needle-128k"]["min_context_tokens"] + 4096
-assert _heavy <= 128_000, (_heavy, "128k-class models must be able to run it")
-assert len(_lc["longctx/needle-128k"]["prompt"]) < 512_000
+_heavy = _lc["longctx/needle-100k"]
+assert 100_000 < _heavy["min_context_tokens"] < 105_000
+assert len(_heavy["prompt"]) < 400_000
 
 
 def _scfg(backend="api", context_tokens=0, max_tokens=4096, **kw):
@@ -499,46 +499,45 @@ def _scfg(backend="api", context_tokens=0, max_tokens=4096, **kw):
     return L.RunConfig(context_tokens=context_tokens, **base)
 
 
-# window unknown (default): everything is sent, exactly as before
 _ids = [t["id"] for t in L.selected_tasks(_scfg())[0]]
 assert _ids == list(_lc), _ids
-# 128k-class windows: all three tiers still fit (incl. pi's ~3.1k scaffolding)
+# Both 128k-class windows fit even a 16k explicit output budget plus pi's scaffold.
 for _ctx in (128_000, 131_072, 262_144):
     for _bk in ("api", "pi"):
         _ids = [t["id"] for t in L.selected_tasks(
-            _scfg(_bk, context_tokens=_ctx))[0]]
+            _scfg(_bk, context_tokens=_ctx, max_tokens=16_384))[0]]
         assert _ids == list(_lc), (_bk, _ctx, _ids)
-# smaller windows: only the over-sized tiers are skipped
+# A ~100k prompt is not a promise to fit a 100k total context window.
+for _ctx in (100_000, 102_400):
+    for _bk in ("api", "pi"):
+        assert L.context_shortfall(_scfg(_bk, context_tokens=_ctx, max_tokens=None),
+                                   _heavy) > 0
 _sel, _sk, _big = L.selected_tasks(_scfg("api", context_tokens=65_536))
-assert [t["id"] for t in _sel] == ["longctx/needle-8k", "longctx/multi-32k"]
-assert [d["id"] for d in _big] == ["longctx/needle-128k"], _big
-# a skip carries its own arithmetic, so the reason is legible without the code
+assert [t["id"] for t in _sel] == ["longctx/needle-8k", "longctx/multi-32k",
+                                      "longctx/sum-32k", "longctx/hops-32k"]
+assert [d["id"] for d in _big] == ["longctx/needle-100k", "longctx/needle-100k-early",
+                                  "longctx/needle-100k-late"], _big
 _d = _big[0]
-assert _d["prompt_est"] == _lc["longctx/needle-128k"]["min_context_tokens"]
+assert _d["prompt_est"] == _heavy["min_context_tokens"]
 assert _d["need"] == _d["prompt_est"] + _d["max_tokens"] + _d["scaffold_est"]
 assert _d["scaffold_est"] == 0 and _d["declared_context"] == 65_536
 assert _d["shortfall"] == _d["need"] - 65_536 > 0
-assert L.context_shortfall(_scfg("api", context_tokens=65_536),
-                           _lc["longctx/needle-128k"]) == _d["shortfall"]
+assert L.context_shortfall(_scfg("api", context_tokens=65_536), _heavy) == _d["shortfall"]
 _sel, _sk, _big = L.selected_tasks(_scfg("api", context_tokens=32_768))
 assert [t["id"] for t in _sel] == ["longctx/needle-8k"], [t["id"] for t in _sel]
-assert [d["id"] for d in _big] == ["longctx/multi-32k", "longctx/needle-128k"], _big
-_sel, _sk, _big = L.selected_tasks(_scfg("api", context_tokens=12_288))
-assert _sel == [] and [d["id"] for d in _big] == list(_lc), (len(_sel), _big)
-# pi's scaffolding raises the bar a little
-_sel, _sk, _big = L.selected_tasks(_scfg("pi", context_tokens=12_288))
-assert _sel == [] and [d["id"] for d in _big] == list(_lc), (len(_sel), _big)
-assert all(d["scaffold_est"] == L._PI_SCAFFOLD_TOKENS for d in _big)
-# a larger --max-tokens reservation raises the bar accordingly
-assert L.context_shortfall(_scfg("api", context_tokens=128_000, max_tokens=8_192),
-                           _lc["longctx/needle-128k"]) > 0
-assert L.context_shortfall(_scfg("api", context_tokens=128_000),
-                           _lc["longctx/needle-128k"]) == 0
-# pi pays for its own scaffolding
-assert L.context_shortfall(_scfg("pi", context_tokens=128_000),
-                           _lc["longctx/needle-128k"]) == 0
-assert L.context_shortfall(_scfg("pi", context_tokens=125_000),
-                           _lc["longctx/needle-128k"]) > 0
+assert [d["id"] for d in _big] == [task_id for task_id in _lc
+                                  if task_id != "longctx/needle-8k"], _big
+for _bk in ("api", "pi"):
+    _sel, _sk, _big = L.selected_tasks(_scfg(_bk, context_tokens=12_288))
+    assert _sel == [] and [d["id"] for d in _big] == list(_lc), (len(_sel), _big)
+    if _bk == "pi":
+        assert all(d["scaffold_est"] == L._PI_SCAFFOLD_TOKENS for d in _big)
+    # Exactly enough fits; one token less does not.
+    _need = _heavy["min_context_tokens"] + 4096 + (3200 if _bk == "pi" else 0)
+    assert L.context_shortfall(_scfg(_bk, context_tokens=_need), _heavy) == 0
+    assert L.context_shortfall(_scfg(_bk, context_tokens=_need - 1), _heavy) == 1
+    assert L.context_shortfall(_scfg(_bk, context_tokens=128_000,
+                                    max_tokens=32_768), _heavy) > 0
 
 # pi declares the real window in its generated models.json (was 262144 always)
 with _tmp.TemporaryDirectory() as scratch:
@@ -681,10 +680,10 @@ assert L.build_parser().parse_args(["run"]).max_tokens is None
 assert L.build_parser().parse_args(["run", "--max-tokens", "8192"]).max_tokens == 8192
 for _backend in ("api", "pi"):
     _cfg = _scfg(_backend, max_tokens=None, context_tokens=125000)
-    _need = L.context_need(_cfg, L.SUITES["longctx"][-1])
+    _need = L.context_need(_cfg, _heavy)
     assert _need["max_tokens"] == 0
     assert _need["need"] == _need["prompt_est"] + _need["scaffold_est"]
-    assert not L.context_shortfall(_cfg, L.SUITES["longctx"][-1])
+    assert not L.context_shortfall(_cfg, _heavy)
     assert L.selected_tasks(_cfg)[0]
 
 print("api parser probes OK")

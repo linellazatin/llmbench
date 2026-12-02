@@ -13,6 +13,9 @@ class ProbeBackend(L.CliBackend):
     def build(self, task, scratch):
         return [sys.executable, "-u", "-c", task["script"]], None
 
+    def stdin_for(self, task):
+        return task.get("stdin")
+
     def parse_line(self, outcome, line):
         raise KeyboardInterrupt
 
@@ -65,6 +68,11 @@ class CliCleanupTests(unittest.TestCase):
                 self.assertIsNotNone(outcome.exit_code)
                 with self.assertRaises(ProcessLookupError):
                     L.os.kill(pids[0], 0)
+
+    def test_interrupt_while_large_stdin_write_is_pending(self):
+        self.run_probe({"prompt": "hi", "stdin": "x" * 384_000,
+                        "script": "import time; print('ready'); time.sleep(60)"},
+                       lambda pid: None)
 
     def test_interrupt_immediately_after_spawn(self):
         def interrupt(pid):

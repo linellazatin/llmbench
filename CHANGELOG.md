@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.3.1
+
+### Added
+
+- SHA-256 task/workload fingerprints with a shared scoring revision, effective-suite recording, and nonblocking comparison warnings for changed task IDs/definitions or unknown legacy fingerprints.
+- Four opt-in long-context tasks: early/late ~100k-token retrieval with new seeds, ~32k-token aggregation, and ~32k-token two-hop lookup with plausible decoys. The existing retrieval prompts and per-prompt ceiling are unchanged by this expansion; the inventory is now 63 tasks.
+
+### Changed
+
+- `--suites full` now excludes extra `longctx/needle-100k-*` variants; `--suites exhaustive` includes them alongside everything in full. Explicit longctx-suite/task selection and backend/context gates remain supported.
+- Moved all test scripts into the `tests/` package; run selftests from the repository root with `python3 -m tests.selftest`. Unittest discovery remains supported.
+- Confidence intervals now use `Student-t intervals` over complete matched repeat means, not pooled different-task measurements. Single repeats and incomplete metric/task coverage have no CI; legacy intervals are not presented as repeatability estimates. Reports and comparisons show the new intervals when available.
+
+### Fixed
+
+- Resized and renamed the heavy long-context task to `longctx/needle-100k` (~103.2k estimated prompt tokens), with updated context-boundary tests and documentation.
+- Enforced JSON-only parsing, numeric types, list-item types, required tool argument schemas, and the requested email body.
+- Required successful test-process exits, expected nonzero test counts, out-of-band embedded-runner summaries, and unchanged protected test files. Generated code still requires host isolation; these checks are not a security sandbox.
+- Included reasoning time in API all-completion throughput while keeping content TTFT separate.
+- Rejected incomplete API streams, stopped reading at `[DONE]`, rejected nonzero CLI exits with partial text, and enforced deadlines during large stdin feeds.
+- Aggregated resource reports across all tasks with sample-weighted means and actual extrema, including when re-rendering older results.
+- Scoring fixes and the resized long-context workload change comparability with earlier results. Historical result files are unchanged.
+
 ## 0.3.0
 
 ### Added
