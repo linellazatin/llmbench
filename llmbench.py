@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import ast
 import fcntl
+import hashlib
 import http.client
 import json
 import math
@@ -45,6 +46,8 @@ from typing import Any, Callable, Optional
 
 VERSION = "0.3.0"
 SCHEMA = 1
+SCORING_REVISION = 1  # bump when shared verifier semantics change
+_CI95_METHOD = "repeat-means-student-t"
 
 # ---------------------------------------------------------------------------
 # small utilities
@@ -83,11 +86,48 @@ def stats(values: list[float]) -> dict:
 
 
 def stats_ci95(values: list[float]) -> Optional[float]:
-    """95% CI half-width over the (repeated) samples; None for n < 2."""
+    """Student-t 95% CI half-width; df capped at 30 conservatively for larger n."""
     values = [v for v in values if v is not None]
     if len(values) < 2:
         return None
-    return round(1.96 * statistics.stdev(values) / math.sqrt(len(values)), 3)
+    # Two-sided 0.975 quantiles for df=1..30 (rounded to six decimals).
+    critical = (12.706205, 4.302653, 3.182446, 2.776445, 2.570582,
+                2.446912, 2.364624, 2.306004, 2.262157, 2.228139,
+                2.200985, 2.178813, 2.160369, 2.144787, 2.131450,
+                2.119905, 2.109816, 2.100922, 2.093024, 2.085963,
+                2.079614, 2.073873, 2.068658, 2.063899, 2.059539,
+                2.055529, 2.051831, 2.048407, 2.045230, 2.042272)
+    t = critical[min(len(values) - 2, len(critical) - 1)]
+    return round(t * statistics.stdev(values) / math.sqrt(len(values)), 3)
+
+
+def repeat_ci95(results: list[dict], key: str) -> Optional[float]:
+    """A fixed-workload CI, not uncertainty from differences between tasks.
+
+    Require the same measured task set in every repeat. Any error, duplicate,
+    missing metric, or missing repeat identity makes the interval unavailable.
+    """
+    groups: dict[int, dict[str, float]] = {}
+    for r in results:
+        rep, task_id, value = r.get("repeat"), r.get("task_id"), r.get(key)
+        if (type(rep) is not int or rep < 0 or not task_id or value is None
+                or r.get("status") not in ("pass", "fail")):
+            return None
+        group = groups.setdefault(rep, {})
+        if task_id in group:
+            return None
+        group[task_id] = value
+    if len(groups) < 2:
+        return None
+    expected = set(next(iter(groups.values())))
+    if any(set(group) != expected for group in groups.values()):
+        return None
+    return stats_ci95([statistics.fmean(group.values()) for group in groups.values()])
+
+
+def _recorded_ci95(totals: dict, metrics: dict, key: str) -> Optional[float]:
+    # Never present legacy pooled-task intervals as repeatability estimates.
+    return metrics.get(key + "_ci95") if totals.get("ci95_method") == _CI95_METHOD else None
 
 
 def gb(mb: float) -> float:
@@ -481,9 +521,16 @@ def aggregate_resources(samples: list[dict], accelerator: str = "none") -> dict:
             "mem_used_gb": {k: gb(v) for k, v in stats(d["mem_used_mb"]).items()},
             "power_w": stats(d["power_w"]),
             "temp_c": stats(d["temp_c"]),
+            "sample_counts": {"core_pct": len(d["core_pct"]),
+                              "mem_used_gb": len(d["mem_used_mb"]),
+                              "power_w": len(d["power_w"]),
+                              "temp_c": len(d["temp_c"])},
         })
     agg = {
         "sample_count": len(samples),
+        "sample_counts": {key: sum(s.get(key) is not None for s in samples)
+                          for key in ("sys_cpu_pct", "ram_used_gb", "page_cache_gb",
+                                      "swap_used_gb")},
         "accelerator": accelerator,
         "chips": chips_out or None,
         "sys_cpu_pct": stats([s.get("sys_cpu_pct") for s in samples]),
@@ -495,6 +542,46 @@ def aggregate_resources(samples: list[dict], accelerator: str = "none") -> dict:
         "proc_rss_mb": stats([s.get("rss_mb") for s in samples if s.get("rss_mb") is not None]),
     }
     return agg
+
+
+def aggregate_run_resources(task_results: list[dict]) -> dict:
+    """Merge task summaries: sample-weighted means and actual extrema.
+
+    Older runs have only task-level sample counts; use those as weights when
+    per-metric counts are unavailable. Percentiles cannot be merged from summaries.
+    """
+    resources = [(r.get("resources") or {}) for r in task_results]
+
+    def merge(entries: list[tuple[dict, int]], key: str) -> dict:
+        values = []
+        for entry, fallback_count in entries:
+            d = entry.get(key) or {}
+            count = entry.get("sample_counts", {}).get(key, fallback_count)
+            if d.get("avg") is not None and count > 0:
+                values.append((d, count))
+        if not values:
+            return {}
+        return {"avg": round(sum(d["avg"] * n for d, n in values)
+                             / sum(n for _, n in values), 3),
+                "min": min(d["min"] for d, _ in values),
+                "peak": max(d["peak"] for d, _ in values)}
+
+    by_chip: dict[int, list[tuple[dict, int]]] = {}
+    for res in resources:
+        for chip in res.get("chips") or []:
+            by_chip.setdefault(chip["chip"], []).append(
+                (chip, res.get("sample_count", 1)))
+    chips = [{"chip": chip_id, **{key: merge(entries, key)
+              for key in ("core_pct", "mem_used_gb", "power_w", "temp_c")}}
+             for chip_id, entries in sorted(by_chip.items())]
+    core = [c["core_pct"]["avg"] for c in chips if c["core_pct"]]
+    hbm = [c["mem_used_gb"]["peak"] for c in chips if c["mem_used_gb"]]
+    entries = [(res, res.get("sample_count", 1)) for res in resources]
+    return {"chip_count": len(chips) or None, "chips": chips or None,
+            "chip_core_pct_avg": round(statistics.fmean(core), 2) if core else None,
+            "chip_hbm_used_peak_gb": max(hbm) if hbm else None,
+            **{key: merge(entries, key) for key in (
+                "sys_cpu_pct", "ram_used_gb", "page_cache_gb", "swap_used_gb")}}
 
 
 # ---------------------------------------------------------------------------
@@ -746,8 +833,9 @@ def check_constraints(ctx: dict, spec: dict) -> dict:
             checks.append({"check": "first_line", "passed": ok, "actual": got[:120]})
         elif t == "json":
             obj, err = _extract_json(text)
-            if obj is None:
-                checks.append({"check": "json_parse", "passed": False, "detail": err})
+            if not isinstance(obj, dict):
+                checks.append({"check": "json_parse", "passed": False,
+                               "detail": err or "expected a JSON object"})
             else:
                 bad = []
                 for key, want in c["shape"].items():
@@ -757,16 +845,17 @@ def check_constraints(ctx: dict, spec: dict) -> dict:
                     val = obj[key]
                     wtype = want.get("type") if isinstance(want, dict) else want
                     wlen = want.get("len") if isinstance(want, dict) else None
-                    type_ok = {"str": str, "int": int, "float": (int, float),
-                               "list": list, "dict": dict, "bool": bool}.get(
-                                   wtype, wtype)
-                    if wtype in ("int", "float") and not isinstance(val, int):
-                        type_ok = False
-                    if type_ok is not False and not isinstance(val, type_ok):
+                    expected_type = {"str": str, "int": int, "float": (int, float),
+                                     "list": list, "dict": dict, "bool": bool}[wtype]
+                    if not isinstance(val, expected_type) or (
+                            wtype in ("int", "float") and isinstance(val, bool)):
                         bad.append(f"{key}: wrong type {type(val).__name__}")
                     elif isinstance(wlen, int) and not (isinstance(val, (list, str, dict))
                                                         and len(val) == wlen):
                         bad.append(f"{key}: len != {wlen}")
+                    if isinstance(want, dict) and want.get("items") == "str" \
+                            and isinstance(val, list) and not all(isinstance(v, str) for v in val):
+                        bad.append(f"{key}: items must be strings")
                 checks.append({"check": "json_shape", "passed": not bad,
                                "detail": bad or None,
                                "actual": json.dumps(obj)[:200]})
@@ -797,23 +886,13 @@ def check_constraints(ctx: dict, spec: dict) -> dict:
 
 
 def _extract_json(text: str):
-    t = text.strip()
+    def reject_constant(value: str):
+        raise ValueError(f"invalid JSON constant: {value}")
+
     try:
-        return json.loads(t), None
-    except json.JSONDecodeError:
-        pass
-    m = re.search(r"```(?:json)?\s*\n?(.*?)```", t, re.S)
-    if m:
-        t2 = m.group(1).strip()
-    else:
-        a, b = t.find("{"), t.rfind("}")
-        t2 = t[a:b + 1] if 0 <= a < b else None
-    if t2:
-        try:
-            return json.loads(t2), None
-        except json.JSONDecodeError as e:
-            return None, str(e)
-    return None, "no JSON object found"
+        return json.loads(text.strip(), parse_constant=reject_constant), None
+    except ValueError as e:
+        return None, str(e)
 
 
 # --- coding: extract solution, run unittest suite ---------------------------
@@ -828,10 +907,79 @@ if __name__ == "__main__":
         unittest.defaultTestLoader.loadTestsFromModule(_sys.modules[__name__]))
     _fails = [str(t).split("\\n")[0]
               for t, _tb in list(_res.failures) + list(_res.errors)]
-    print(_json.dumps({"total": _res.testsRun,
-                       "passed": _res.testsRun - len(_fails),
-                       "failed": _fails}))
+    _summary = {"total": _res.testsRun,
+                "passed": _res.testsRun - len(_fails) - len(_res.skipped),
+                "failed": _fails}
+    print(_json.dumps(_summary))
+    if len(_sys.argv) == 2:
+        with open(_sys.argv[1], "w") as _f:
+            _json.dump(_summary, _f)
+    _sys.exit(0 if _res.wasSuccessful() else 1)
 '''
+
+
+def _expected_test_count(tests: str) -> int:
+    # Embedded suites use direct test methods, with no generated/inherited cases.
+    return sum(1 for cls in ast.parse(tests).body if isinstance(cls, ast.ClassDef)
+               for method in cls.body if isinstance(method, ast.FunctionDef)
+               and method.name.startswith("test_"))
+
+
+def _protected_files_ok(root: str, files: dict) -> bool:
+    for name, expected in files.items():
+        try:
+            with open(os.path.join(root, name)) as f:
+                if f.read() != expected:
+                    return False
+        except OSError:
+            return False
+    return True
+
+
+def _run_test_command(cmd: list[str], cwd: str, timeout: float,
+                      expected_tests: Optional[int] = None,
+                      protected_files: Optional[dict] = None) -> dict:
+    protected = protected_files or {}
+    if not _protected_files_ok(cwd, protected):
+        return {"passed": False, "detail": "protected test files changed or missing"}
+    with tempfile.TemporaryDirectory(prefix="llmbench-verdict-") as verdict_dir:
+        result_path = os.path.join(verdict_dir, "result.json")
+        # Embedded suites report out-of-band: arbitrary solution stdout is not
+        # test-runner evidence. This is integrity checking, not a Python sandbox.
+        argv = cmd + [result_path] if expected_tests is not None else cmd
+        try:
+            proc = subprocess.run(argv, cwd=cwd, capture_output=True, text=True,
+                                  timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return {"passed": False, "detail": "test run timed out"}
+        summary = None
+        if expected_tests is not None:
+            try:
+                with open(result_path) as f:
+                    summary = json.load(f)
+            except (OSError, ValueError):
+                pass
+        else:
+            for line in reversed(proc.stdout.splitlines()):
+                if line.strip().startswith('{"total"'):
+                    try:
+                        summary = json.loads(line)
+                    except ValueError:
+                        pass
+                    break
+    unchanged = _protected_files_ok(cwd, protected)
+    valid = (isinstance(summary, dict)
+             and type(summary.get("total")) is int and summary["total"] > 0
+             and type(summary.get("passed")) is int
+             and summary["passed"] == summary["total"]
+             and summary.get("failed") == []
+             and (expected_tests is None or summary["total"] == expected_tests))
+    return {"passed": proc.returncode == 0 and unchanged and valid,
+            "tests": summary, "exit_code": proc.returncode,
+            "detail": ("protected test files changed or missing" if not unchanged
+                       else "missing, incomplete, or failed test run"
+                       if not valid or proc.returncode else None),
+            "stdout_tail": proc.stdout[-600:], "stderr_tail": proc.stderr[-600:]}
 
 
 def _extract_code(response: str) -> str:
@@ -859,32 +1007,13 @@ def check_code(ctx: dict, spec: dict) -> dict:
     os.makedirs(work, exist_ok=True)
     with open(os.path.join(work, "solution.py"), "w") as f:
         f.write(code)
+    tests = spec["tests"] + TEST_BOILERPLATE
     with open(os.path.join(work, "test.py"), "w") as f:
-        f.write(spec["tests"] + TEST_BOILERPLATE)
-    try:
-        proc = subprocess.run(
-            [sys.executable, "test.py"], cwd=work, capture_output=True, text=True,
-            timeout=spec.get("timeout", 60))
-        out, err = proc.stdout, proc.stderr
-    except subprocess.TimeoutExpired:
-        return {"passed": False, "detail": "test run timed out",
-                "code_dir": work}
-    summary = None
-    for line in reversed(out.splitlines()):
-        line = line.strip()
-        if line.startswith('{"total"'):
-            try:
-                summary = json.loads(line)
-            except json.JSONDecodeError:
-                pass
-            break
-    if summary is None:
-        return {"passed": False, "detail": "no test summary",
-                "stdout_tail": out[-800:], "stderr_tail": err[-800:],
-                "code_dir": work}
-    return {"passed": summary["passed"] == summary["total"],
-            "tests": summary, "source": source, "code_dir": work,
-            "stderr_tail": err[-400:]}
+        f.write(tests)
+    verdict = _run_test_command(
+        [sys.executable, "test.py"], work, spec.get("timeout", 60),
+        _expected_test_count(spec["tests"]), {"test.py": tests})
+    return {**verdict, "source": source, "code_dir": work}
 
 
 def check_file(ctx: dict, spec: dict) -> dict:
@@ -910,26 +1039,8 @@ def check_run(ctx: dict, spec: dict) -> dict:
     if isinstance(cmd, str):
         import shlex
         cmd = shlex.split(cmd)
-    try:
-        proc = subprocess.run(cmd, cwd=ctx["scratch"], capture_output=True,
-                              text=True, timeout=spec.get("timeout", 120))
-        out, err = proc.stdout, proc.stderr
-    except subprocess.TimeoutExpired:
-        return {"passed": False, "detail": "post-task command timed out"}
-    summary = None
-    for line in reversed(out.splitlines()):
-        line = line.strip()
-        if line.startswith('{"total"'):
-            try:
-                summary = json.loads(line)
-            except json.JSONDecodeError:
-                pass
-            break
-    if summary is None:
-        return {"passed": False, "detail": "no test summary found",
-                "stdout_tail": out[-600:], "stderr_tail": err[-600:]}
-    return {"passed": summary["passed"] == summary["total"], "tests": summary,
-            "stdout_tail": out[-400:], "stderr_tail": err[-400:]}
+    return _run_test_command(cmd, ctx["scratch"], spec.get("timeout", 120),
+                             spec.get("expected_tests"), spec.get("protected_files"))
 
 
 # --- tool calling -------------------------------------------------------------
@@ -950,6 +1061,25 @@ def _args_ok(args: dict, subset: dict) -> bool:
 def check_toolcall(ctx: dict, spec: dict) -> dict:
     calls = ctx.get("tool_calls") or []
     checks: list[dict] = []
+    definitions = {d["function"]["name"]: d["function"]["parameters"]
+                   for d in ctx.get("tools") or []}
+    for call in calls:
+        args = call["args"]
+        schema = definitions.get(call["name"])
+        # The suite advertises flat string/integer arguments. Validate the
+        # required fields as well as any supplied known optional properties.
+        valid = isinstance(args, dict)
+        if definitions:
+            valid = valid and schema is not None
+            if valid:
+                valid = all(key in args for key in schema.get("required", []))
+                valid = valid and all(
+                    type(args[key]) is {"string": str, "integer": int}[prop["type"]]
+                    for key, prop in schema["properties"].items() if key in args)
+        if not valid:
+            return {"passed": False, "content_ok": False, "calls": calls,
+                    "checks": [{"check": "tool argument schema", "passed": False,
+                                "actual": call}]}
     if spec.get("no_calls"):
         checks.append({"check": "no_calls", "passed": not calls,
                        "actual_calls": len(calls)})
@@ -1174,6 +1304,8 @@ class ApiBackend:
                     conn.sock.settimeout(min(self.timeout, remaining))
                 chunk = resp.read1(65536)
                 if not chunk:
+                    if not done and res.finish_reason is None:
+                        res.error = "stream interrupted (EOF before completion)"
                     break
                 buf += chunk
                 while b"\n" in buf:
@@ -1198,6 +1330,8 @@ class ApiBackend:
                         res.completion_tokens = usage.get("completion_tokens")
                         res.total_tokens = usage.get("total_tokens")
                         res.raw_last = usage
+                if done:
+                    break
             for idx in sorted(tc_acc):
                 d = tc_acc[idx]
                 try:
@@ -1219,8 +1353,6 @@ class ApiBackend:
         finally:
             conn.close()
             res.total_s = time.monotonic() - t0
-        if res.ttft_first_content_s is None and res.ttft_first_reasoning_s is not None:
-            res.ttft_first_content_s = res.ttft_first_reasoning_s
         return res
 
     def _apply_delta(self, res: "ChatResult", choice: dict, t0: float,
@@ -1287,7 +1419,9 @@ class ApiBackend:
         token_source = self._est_if_missing(r, prompt_text)
         o = TaskOutcome(
             text=r.text, reasoning=r.reasoning, ttft_s=r.ttft_first_content_s,
-            ttft_model_s=r.ttft_first_content_s,
+            ttft_model_s=min((v for v in (r.ttft_first_content_s,
+                                          r.ttft_first_reasoning_s) if v is not None),
+                             default=None),
             ttft_first_reasoning_s=r.ttft_first_reasoning_s, total_s=r.total_s,
             prompt_tokens=r.prompt_tokens, completion_tokens=r.completion_tokens,
             total_tokens=r.total_tokens, token_source=token_source,
@@ -1355,6 +1489,9 @@ class CliBackend:
         pass
 
     def finalize(self, outcome: TaskOutcome) -> None:  # noqa: B027
+        if outcome.exit_code not in (0, None) and not outcome.error:
+            outcome.error = (f"{self.name} exit {outcome.exit_code}: "
+                             f"{outcome.stderr_tail[-300:]}")
         if outcome.completion_tokens is None:
             outcome.completion_tokens = _est_tokens(outcome.text)
             est_prompt = getattr(outcome, "_est_prompt", self._prompt)
@@ -1384,7 +1521,7 @@ class CliBackend:
             stdin=subprocess.PIPE if stdin_text is not None
             else subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
-        th = eth = None
+        th = eth = ith = None
         try:
             set_root(proc.pid)
             t0 = time.monotonic()
@@ -1424,15 +1561,21 @@ class CliBackend:
             th.start()
             eth = threading.Thread(target=err_drain, daemon=True)
             eth.start()
-            if stdin_text is not None:
-                # after the reader threads are up: the child consumes at startup
-                # while its stdout sits in the kernel pipe buffer
+            stdin_errors: list[str] = []
+
+            def feed_stdin() -> None:
                 try:
                     assert proc.stdin is not None
                     proc.stdin.write(stdin_text.encode())
                     proc.stdin.close()
-                except OSError as e:
-                    outcome.error = f"stdin feed failed: {e}"
+                except (OSError, ValueError) as e:
+                    stdin_errors.append(f"stdin feed failed: {e}")
+
+            if stdin_text is not None:
+                # A large write can block if the child stops consuming stdin.
+                # Keep the main thread free to enforce the same wall deadline.
+                ith = threading.Thread(target=feed_stdin, daemon=True)
+                ith.start()
             buf = b""
             closed = False
             while not closed:
@@ -1460,15 +1603,18 @@ class CliBackend:
             if buf.strip():
                 # a final event without a trailing newline must not be dropped
                 self.parse_line(outcome, buf.decode(errors="replace").rstrip("\r"))
-            th.join(timeout=5)
-            eth.join(timeout=5)
-            outcome.exit_code = proc.poll()
-            if outcome.exit_code is None:  # not yet reaped (rare after pipe EOF)
-                try:
-                    outcome.exit_code = proc.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    self._kill(proc)
-                    outcome.exit_code = proc.wait()
+            try:
+                outcome.exit_code = proc.wait(timeout=max(0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                self._kill(proc)
+                outcome.exit_code = proc.wait()
+                if not outcome.error:
+                    outcome.error = f"timeout after {cfg.timeout:.0f}s"
+            for thread in (th, eth, ith):
+                if thread is not None:
+                    thread.join(timeout=5)
+            if stdin_errors and not outcome.error:
+                outcome.error = stdin_errors[0]
             outcome.stderr_tail = b"".join(err_chunks)[-1200:].decode(errors="replace")
             outcome.total_s = time.monotonic() - t0
             if outcome.ttft_model_s is not None:  # parse_line stored a monotonic clock value
@@ -1482,7 +1628,7 @@ class CliBackend:
             if proc.poll() is None:
                 self._kill(proc)
             proc.wait()
-            for thread in (th, eth):
+            for thread in (th, eth, ith):
                 if thread is not None and thread.ident is not None:
                     thread.join(timeout=5)
             for pipe in (proc.stdin, proc.stdout, proc.stderr):
@@ -1556,8 +1702,6 @@ class DshBackend(CliBackend):
         if outcome.ttft_model_s is None:
             outcome.ttft_model_s = outcome.ttft_s
         super().finalize(outcome)
-        if outcome.exit_code not in (0, None) and not outcome.text:
-            outcome.error = f"dsh exit {outcome.exit_code}: {outcome.stderr_tail[-300:]}"
 
 
 class CodexBackend(CliBackend):
@@ -1620,11 +1764,7 @@ class CodexBackend(CliBackend):
         outcome.text = outcome.text.strip()
         super().finalize(outcome)
         if not outcome.text and not outcome.error:
-            if outcome.exit_code not in (0, None):
-                outcome.error = (f"codex exit {outcome.exit_code}: "
-                                 f"{outcome.stderr_tail[-300:]}")
-            else:
-                outcome.error = "no agent_message received"
+            outcome.error = "no agent_message received"
 
 
 @contextmanager
@@ -1918,11 +2058,7 @@ class PiBackend(CliBackend):
         outcome.text = outcome.text.strip()
         super().finalize(outcome)
         if not outcome.text and not outcome.error:
-            if outcome.exit_code not in (0, None):
-                outcome.error = (f"pi exit {outcome.exit_code}: "
-                                  f"{outcome.stderr_tail[-300:]}")
-            else:
-                outcome.error = "no assistant message received"
+            outcome.error = "no assistant message received"
 
 
 class OpenCodeBackend(CliBackend):
@@ -2032,10 +2168,7 @@ class OpenCodeBackend(CliBackend):
     def finalize(self, outcome: TaskOutcome) -> None:
         outcome.text = outcome.text.strip()
         super().finalize(outcome)
-        if not outcome.error and outcome.exit_code not in (0, None):
-            outcome.error = (f"opencode exit {outcome.exit_code}: "
-                             f"{outcome.stderr_tail[-300:]}")
-        elif not outcome.text and not outcome.error:
+        if not outcome.text and not outcome.error:
             outcome.error = "no text response received"
 
 
@@ -2088,6 +2221,27 @@ def build_backend(cfg: "RunConfig"):
 def task(id: str, prompt: str, verify: dict, **meta) -> dict:
     return {"id": id, "suite": id.split("/")[0], "prompt": prompt,
             "verify": verify, **meta}
+
+
+def _json_digest(value: Any) -> str:
+    encoded = json.dumps(value, sort_keys=True, separators=(",", ":"),
+                         ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def task_fingerprint(t: dict) -> str:
+    definition = dict(t)
+    verify = t["verify"]
+    cmd = verify.get("cmd")
+    if verify["type"] == "run" and isinstance(cmd, list) and cmd and cmd[0] == sys.executable:
+        definition["verify"] = {**verify, "cmd": ["$PYTHON", *cmd[1:]]}
+    return _json_digest({"scoring_revision": SCORING_REVISION, "task": definition})
+
+
+def workload_manifest(tasks: list[dict]) -> dict:
+    manifest = {"scoring_revision": SCORING_REVISION,
+                "tasks": {t["id"]: task_fingerprint(t) for t in sorted(tasks, key=lambda t: t["id"])}}
+    return {**manifest, "fingerprint": _json_digest(manifest)}
 
 
 CONTRACT = (
@@ -2330,7 +2484,8 @@ IFEVAL_TASKS: list[dict] = [
          "(integer), \"hobbies\" (list of exactly 3 strings).",
          {"type": "constraints", "checks": [
              {"type": "json", "shape": {
-                 "name": "str", "age": "int", "hobbies": {"type": "list", "len": 3}}}]}),
+                 "name": "str", "age": "int",
+                 "hobbies": {"type": "list", "len": 3, "items": "str"}}}]}),
     task("ifeval/include-exclude",
          "Write one sentence about a project launch. You must include the "
          "words 'alpha', 'beta' and 'gamma' in that sentence. Do NOT use the "
@@ -2604,7 +2759,8 @@ TOOLS_TASKS: list[dict] = [
          {"type": "toolcall", "calls": [
              {"name": "send_email",
               "args_subset": {"to": "alice@example.com",
-                              "subject": "Meeting moved"}}]},
+                              "subject": "Meeting moved",
+                              "body": "The meeting is now at 3pm."}}]},
          system=TOOL_SYSTEM, tools=[T_EMAIL]),
     task("tools/booking", "Book a table for 4 under the name 'Bob Stone' on "
                          "2026-08-14.",
@@ -2657,16 +2813,7 @@ class Test(unittest.TestCase):
         self.assertEqual(double_total([-1, 2, -3]), -4)
 
 
-if __name__ == "__main__":
-    import json as _json, sys as _sys
-    _runner = unittest.TextTestRunner(verbosity=0)
-    _res = _runner.run(unittest.defaultTestLoader.loadTestsFromModule(_sys.modules[__name__]))
-    _fails = [str(t).split("\\n")[0]
-              for t, _tb in list(_res.failures) + list(_res.errors)]
-    print(_json.dumps({"total": _res.testsRun,
-                       "passed": _res.testsRun - len(_fails),
-                       "failed": _fails}))
-'''
+''' + TEST_BOILERPLATE
 
 AGENTIC_TASKS: list[dict] = [
     task("agentic/file-create",
@@ -2700,7 +2847,9 @@ AGENTIC_TASKS: list[dict] = [
          "and tests.py, then fix buggy.py so that `python3 tests.py` passes all "
          "tests. Do not modify tests.py. Reply with a one-line summary of the "
          "fix.",
-         {"type": "run", "cmd": ["python3", "tests.py"], "timeout": 120},
+         {"type": "run", "cmd": [sys.executable, "tests.py"], "timeout": 120,
+          "expected_tests": _expected_test_count(BUGGY_TESTS),
+          "protected_files": {"tests.py": BUGGY_TESTS}},
          setup={"buggy.py": BUGGY_PY, "tests.py": BUGGY_TESTS},
          backends=CLI_BACKENDS),
 ]
@@ -2774,18 +2923,22 @@ def _filler_log(seed: int, n_chars: int) -> str:
     return "\n".join(lines)
 
 
-def _needle_doc(seed: int, n_chars: int, codes: list[str],
-                positions: list[float]) -> str:
-    """Fisher-free: splice 'MAGIC CODE: X' lines into a filler doc at
-    fractional positions (deterministic for a fixed seed)."""
+def _log_records(seed: int, n_chars: int, records: list[str],
+                 positions: list[float]) -> str:
+    """Splice records at fractional line positions in deterministic filler."""
     lines = _filler_log(seed, n_chars).split("\n")
     n_inserted = 0
-    for code, pos in zip(codes, positions):
+    for record, pos in zip(records, positions):
         idx = min(len(lines) - 1 - n_inserted, int(len(lines) * pos))
-        lines.insert(idx + n_inserted,
-                     f"MAGIC CODE: {code} — remember this code exactly.")
+        lines.insert(idx + n_inserted, record)
         n_inserted += 1
     return "\n".join(lines)
+
+
+def _needle_doc(seed: int, n_chars: int, codes: list[str],
+                positions: list[float]) -> str:
+    records = [f"MAGIC CODE: {code} — remember this code exactly." for code in codes]
+    return _log_records(seed, n_chars, records, positions)
 
 
 def _min_context_tokens(prompt: str) -> int:
@@ -2798,17 +2951,54 @@ def _min_context_tokens(prompt: str) -> int:
     return int(len(prompt) / 3.8 * 1.02) + 1
 
 
+def _context_task(id: str, doc: str, question: str, verify: dict, **meta) -> dict:
+    prompt = f"Below is a long machine log.\n\n{doc}\n\n{question}\n" + CONTRACT
+    # The gate adds output reservation and backend scaffolding separately.
+    return task(id, prompt, verify, min_context_tokens=_min_context_tokens(prompt), **meta)
+
+
 def _longctx(id: str, seed: int, n_chars: int, codes: list[str],
              positions: list[float], question: str, expected: str) -> dict:
-    doc = _needle_doc(seed, n_chars, codes, positions)
-    prompt = (f"Below is a long machine log.\n\n{doc}\n\n{question}\n"
-              + CONTRACT)
-    # `min_context_tokens` = prompt footprint only; the runner adds the
-    # --max-tokens output reservation when it gates a task against
-    # --context-tokens (a served window must hold both).
-    return task(id, prompt,
-                {"type": "answer", "value": expected, "compact": True},
-                min_context_tokens=_min_context_tokens(prompt))
+    return _context_task(
+        id, _needle_doc(seed, n_chars, codes, positions), question,
+        {"type": "answer", "value": expected, "compact": True},
+        longctx={"kind": "retrieval", "seed": seed, "positions": positions})
+
+
+def _longctx_sum(seed: int) -> dict:
+    rnd = random.Random(seed)
+    counts = [rnd.randint(10, 90) for _ in range(3)]
+    records = [f"AUDIT batch=cedar accepted={counts[0]}",
+               "AUDIT batch=birch accepted=900",
+               f"AUDIT batch=cedar accepted={counts[1]}",
+               "AUDIT batch=oak accepted=700",
+               f"AUDIT batch=cedar accepted={counts[2]}"]
+    positions = [0.10, 0.30, 0.50, 0.70, 0.90]
+    return _context_task(
+        "longctx/sum-32k", _log_records(seed, 128_000, records, positions),
+        "Sum the accepted counts from every AUDIT record for batch cedar. "
+        "Ignore all other batches. What is the total?",
+        {"type": "math", "value": sum(counts)},
+        longctx={"kind": "aggregation", "seed": seed, "positions": positions})
+
+
+def _longctx_hops(seed: int) -> dict:
+    rnd = random.Random(seed)
+    start, middle, end, decoy = rnd.sample(["A7Q", "B2R", "C9S", "D4T", "E6V", "F8W"], 4)
+    code, other_code, middle_code = rnd.sample(
+        ["H6V2", "N8C4", "R3P7", "K4M9", "T2Z5", "B7L3"], 3)
+    # The destination comes first; other plausible values require following the links.
+    records = [f"VALUE key={end} code={code}", f"VALUE key={decoy} code={other_code}",
+               f"ROUTE key={decoy} next={start}", f"ROUTE key={middle} next={end}",
+               f"VALUE key={middle} code={middle_code}", f"ROUTE key={start} next={middle}"]
+    positions = [0.10, 0.25, 0.40, 0.55, 0.70, 0.90]
+    return _context_task(
+        "longctx/hops-32k", _log_records(seed, 128_000, records, positions),
+        f"Start at key {start}. Follow exactly two ROUTE next links, then return "
+        "the VALUE code for the resulting key. Ignore values at intermediate "
+        "keys and unrelated routes. What is the code?",
+        {"type": "answer", "value": code, "compact": True},
+        longctx={"kind": "multi-hop", "seed": seed, "positions": positions})
 
 
 LONGCTX_TASKS: list[dict] = [
@@ -2826,15 +3016,27 @@ LONGCTX_TASKS: list[dict] = [
                       "they appear, separated by commas (e.g. 'AB12, CD34, "
                       "EF56').",
              expected="A1B2, C3D4, E5F6"),
-    # 128k-token-window tier: ~120k prompt tokens leaves room for output
-    # in 128000- and 131072-token windows; no output cap is imposed by default.
-    # (512k chars ≈ 134k prompt tokens on the served tokenizer — that overshot
-    # every 128k window and could only ever return a context-length error.)
-    _longctx("longctx/needle-128k", seed=303, n_chars=448_000,
+    # ~100k-prompt-token tier (conservative gate estimate ~103k).
+    # Targets 128000/131072-token windows, not 100k windows. Pi scaffolding
+    # plus an explicit 16384-token output reservation still fits either.
+    # With no explicit output cap, backend/server defaults determine headroom.
+    _longctx("longctx/needle-100k", seed=303, n_chars=384_000,
              codes=["M3R9"], positions=[0.50],
              question="The log contains exactly one line of the form "
                       "'MAGIC CODE: <code>'. What is the magic code?",
              expected="M3R9"),
+    _longctx("longctx/needle-100k-early", seed=304, n_chars=384_000,
+             codes=["F7K2"], positions=[0.10],
+             question="The log contains exactly one line of the form "
+                      "'MAGIC CODE: <code>'. What is the magic code?",
+             expected="F7K2"),
+    _longctx("longctx/needle-100k-late", seed=305, n_chars=384_000,
+             codes=["W9Q4"], positions=[0.90],
+             question="The log contains exactly one line of the form "
+                      "'MAGIC CODE: <code>'. What is the magic code?",
+             expected="W9Q4"),
+    _longctx_sum(seed=401),
+    _longctx_hops(seed=402),
 ]
 
 SUITES: dict[str, list[dict]] = {
@@ -2930,9 +3132,10 @@ def selected_tasks(cfg: RunConfig) -> tuple[list[dict], int, list[dict]]:
     out: list[dict] = []
     skipped = 0
     too_large: list[dict] = []
+    exhaustive = "exhaustive" in cfg.suites
     if cfg.suites:
-        # `full` is the explicit opt-in for every suite, including longctx.
-        active = set(SUITES) if "full" in cfg.suites else set(cfg.suites)
+        # Both presets include longctx; only exhaustive includes extra 100k variants.
+        active = set(SUITES) if exhaustive or "full" in cfg.suites else set(cfg.suites)
     elif cfg.tasks:
         # an explicit task filter IS an explicit selection — the heavy-suite
         # exclusion applies only to default (unfiltered) runs
@@ -2944,6 +3147,9 @@ def selected_tasks(cfg: RunConfig) -> tuple[list[dict], int, list[dict]]:
             continue
         for t in tasks_:
             if cfg.tasks and t["id"] not in cfg.tasks:
+                continue
+            if ("full" in cfg.suites and not exhaustive and not cfg.tasks
+                    and t["id"].startswith("longctx/needle-100k-")):
                 continue
             if t.get("backends") and cfg.backend not in t["backends"]:
                 skipped += 1
@@ -3083,9 +3289,10 @@ def run_suite(cfg: RunConfig, out_dir: str, log: Callable[[str], None] = print) 
         "schema": SCHEMA,
         "tool": f"llmbench {VERSION}",
         "started_at": now_iso(),
+        "workload": workload_manifest(tasks),
         "config": {
             "backend": cfg.backend, "model": cfg.model, "endpoint": cfg.endpoint,
-            "suites": cfg.suites or sorted(set(SUITES) - DEFAULT_EXCLUDE),
+            "suites": sorted({t["suite"] for t in tasks}),
             "task_filter": cfg.tasks,
             "repeat": cfg.repeat, "max_tokens": cfg.max_tokens,
             "temperature": cfg.temperature, "timeout_s": cfg.timeout,
@@ -3102,11 +3309,11 @@ def run_suite(cfg: RunConfig, out_dir: str, log: Callable[[str], None] = print) 
         "metrics_legend": {
             "ttft_s": ("api: request sent -> first content token. "
                         "cli: spawn -> first stdout byte (includes CLI startup)"),
-            "ttft_model_s": ("first MODEL-originated output (api: first token; "
-                              "codex: first item event; claude: first assistant event; "
-                              "pi: first assistant event; dsh: final message, since it "
-                              "buffers) — use this for cross-backend "
-                              "model-latency comparisons"),
+            "ttft_model_s": ("request/spawn -> first MODEL-originated output "
+                              "(api: earliest reasoning/content token; codex: first "
+                              "item event; claude/pi: first assistant event; "
+                              "opencode: first text event; dsh: buffered final message). "
+                              "CLI timings include startup and differ in event granularity"),
             "ttft_first_reasoning_s": ("api: request sent -> first reasoning token "
                                        "(reasoning and reasoning_content deltas both "
                                        "count). cli backends: degenerate (= ttft_s)"),
@@ -3114,6 +3321,10 @@ def run_suite(cfg: RunConfig, out_dir: str, log: Callable[[str], None] = print) 
             "decode_tps": "content chunks / (total - ttft) — content-only rate (api only)",
             "gen_tps": "completion tokens / (total - ttft_model_s); includes tool round-trips on cli backends",
             "overall_tps": "completion tokens / total — incl. TTFT",
+            "ci95": ("Student-t 95% half-width over complete matched repeat means, "
+                     "df conservatively capped at 30. Requires >=2 repeats with "
+                     "the same task set and no errors/missing metrics. This measures "
+                     "repeatability of the fixed workload, not variation between tasks"),
             "tokens": ("server usage when reported (token_source=server: api — the "
                        "stream's usage chunk; codex/claude/" 
                        "pi — cumulative over the task's internal API calls, incl. the "
@@ -3233,6 +3444,7 @@ def run_one_task(cfg: RunConfig, t: dict, backend: Any, prober: NPUProber,
     res: dict[str, Any] = {
         "id": rid,
         "task_id": t["id"],
+        "task_fingerprint": task_fingerprint(t),
         "suite": t["suite"],
         "repeat": rep,
         "backend": cfg.backend,
@@ -3261,7 +3473,7 @@ def run_one_task(cfg: RunConfig, t: dict, backend: Any, prober: NPUProber,
     }
     # Throughput definitions (see run.json "metrics_legend"):
     #   ttft_s          first output byte (cli) / first content token (api)
-    #   ttft_model_s    first MODEL-originated output (cli startup excluded)
+    #   ttft_model_s    first MODEL-originated output (cli timing starts at spawn)
     #   decode_tps      content chunks / (end - ttft)  [api, content-only rate]
     #   gen_tps        completion tokens / (end - first model output)
     #   overall_tps    completion tokens / total latency             [incl. TTFT]
@@ -3295,7 +3507,8 @@ def run_one_task(cfg: RunConfig, t: dict, backend: Any, prober: NPUProber,
                                   f"unknown verifier '{t['verify']['type']}'"}
             else:
                 ctx = {"response": result.text, "tool_calls": result.tool_calls,
-                       "task_id": rid, "out_dir": out_dir, "scratch": scratch}
+                       "tools": t.get("tools"), "task_id": rid,
+                       "out_dir": out_dir, "scratch": scratch}
                 res["verdict"] = verifier(ctx, t["verify"])
                 res["status"] = "pass" if res["verdict"]["passed"] else "fail"
                 # verifiers that compare a delivered value report both readings;
@@ -3343,6 +3556,7 @@ def run_one_task(cfg: RunConfig, t: dict, backend: Any, prober: NPUProber,
                        if vd.get("content_ok") and not vd.get("passed") else "")
         with open(os.path.join(task_dir, f"{task_key}.md"), "w") as f:
             f.write(f"# {rid}\n\n- suite: {t['suite']}\n- backend: {cfg.backend}\n"
+                    f"- task fingerprint: {res['task_fingerprint']}\n"
                     f"- status: {_html_status(res['status'])}{status_note}\n"
                     f"- ttft: {r3(res['ttft_s'])}s (first reasoning: "
                     f"{r3(res.get('ttft_first_reasoning_s'))}s)  total: {res['total_s']}s\n"
@@ -3409,36 +3623,17 @@ def compute_totals(task_results: list[dict]) -> dict:
                                           r["verdict"].get("passed")))
                                  / len(scored), 3) if scored else None,
             "ttft_s": stats([r["ttft_s"] for r in rs]),
-            "ttft_s_ci95": stats_ci95([r["ttft_s"] for r in rs]),
+            "ttft_s_ci95": repeat_ci95(rs, "ttft_s"),
             "ttft_model_s": stats([r.get("ttft_model_s") for r in rs]),
-            "ttft_model_s_ci95": stats_ci95([r.get("ttft_model_s") for r in rs]),
+            "ttft_model_s_ci95": repeat_ci95(rs, "ttft_model_s"),
             "total_s": stats([r["total_s"] for r in rs]),
-            "total_s_ci95": stats_ci95([r["total_s"] for r in rs]),
+            "total_s_ci95": repeat_ci95(rs, "total_s"),
             "decode_tps": stats([r["decode_tps"] for r in rs]),
             "gen_tps": stats([r["gen_tps"] for r in rs]),
-            "gen_tps_ci95": stats_ci95([r["gen_tps"] for r in rs]),
+            "gen_tps_ci95": repeat_ci95(rs, "gen_tps"),
             "prompt_tokens": sum(r.get("prompt_tokens") or 0 for r in rs),
             "completion_tokens": sum(r.get("completion_tokens") or 0 for r in rs),
         }
-    def flat(key: str) -> list:
-        out = []
-        for r in task_results:
-            res = r.get("resources") or {}
-            v = res.get(key)
-            if isinstance(v, dict) and v.get("avg") is not None:
-                out.append(v["avg"])
-        return out
-
-    chip_core: list[float] = []
-    chip_hbm_peak: list[float] = []
-    chip_ids: set[int] = set()
-    for r in task_results:
-        for c in (r.get("resources") or {}).get("chips") or []:
-            chip_ids.add(c["chip"])
-            if c.get("core_pct", {}).get("avg") is not None:
-                chip_core.append(c["core_pct"]["avg"])
-            if c.get("mem_used_gb", {}).get("peak") is not None:
-                chip_hbm_peak.append(c["mem_used_gb"]["peak"])
     return {
         "n_tasks": len(task_results),
         "n_pass": sum(1 for r in task_results if r.get("status") == "pass"),
@@ -3448,30 +3643,22 @@ def compute_totals(task_results: list[dict]) -> dict:
                          r["verdict"].get("content_ok",
                                          r["verdict"].get("passed"))),
         "suites": suites_out,
+        "ci95_method": _CI95_METHOD,
         "ttft_s": stats([r["ttft_s"] for r in ok]),
-        "ttft_s_ci95": stats_ci95([r["ttft_s"] for r in ok]),
+        "ttft_s_ci95": repeat_ci95(task_results, "ttft_s"),
         "ttft_model_s": stats([r.get("ttft_model_s") for r in ok]),
-        "ttft_model_s_ci95": stats_ci95([r.get("ttft_model_s") for r in ok]),
+        "ttft_model_s_ci95": repeat_ci95(task_results, "ttft_model_s"),
         "token_source": _token_source_label(task_results),
         "total_s": stats([r["total_s"] for r in ok]),
-        "total_s_ci95": stats_ci95([r["total_s"] for r in ok]),
+        "total_s_ci95": repeat_ci95(task_results, "total_s"),
         "decode_tps": stats([r["decode_tps"] for r in ok]),
         "gen_tps": stats([r["gen_tps"] for r in ok]),
-        "gen_tps_ci95": stats_ci95([r["gen_tps"] for r in ok]),
+        "gen_tps_ci95": repeat_ci95(task_results, "gen_tps"),
         "overall_tps": stats([r["overall_tps"] for r in ok]),
         "prompt_tokens": sum(r.get("prompt_tokens") or 0 for r in ok),
         "completion_tokens": sum(r.get("completion_tokens") or 0 for r in ok),
         "total_tokens": sum(r.get("total_tokens") or 0 for r in ok),
-        "resources_run": {
-            "chip_count": len(chip_ids) or None,
-            "chip_core_pct_avg": (round(statistics.fmean(chip_core), 2)
-                                   if chip_core else None),
-            "chip_hbm_used_peak_gb": max(chip_hbm_peak) if chip_hbm_peak else None,
-            "sys_cpu_pct": stats(flat("sys_cpu_pct")),
-            "ram_used_gb": stats(flat("ram_used_gb")),
-            "page_cache_gb": stats(flat("page_cache_gb")),
-            "swap_used_gb": stats(flat("swap_used_gb")),
-        },
+        "resources_run": aggregate_run_resources(task_results),
     }
 
 
@@ -3506,6 +3693,10 @@ def render_report_md(run: dict) -> str:
     L.append(f"- endpoint: `{cfg['endpoint']}`  ·  repeat: {cfg['repeat']}  "
              f"·  max_tokens: {cfg['max_tokens']}  ·  "
              f"temperature: {_temp_label(cfg['temperature'])}")
+    workload = run.get("workload") or {}
+    L.append(f"- workload fingerprint: `{workload['fingerprint']}`"
+             f" · scoring revision: {workload['scoring_revision']}"
+             if workload else "- workload fingerprint: unavailable (legacy run)")
     if cfg.get("context_tokens"):
         L.append(f"- declared context window: {cfg['context_tokens']:,} tokens"
                  + (f"  ·  screened out for size: "
@@ -3533,35 +3724,38 @@ def render_report_md(run: dict) -> str:
                  f"{tot['n_content']}/{tot['n_tasks']} is formatting, not wrong answers.")
     L.append("")
 
-    def statline(name: str, d: dict, unit: str) -> str:
+    def statline(name: str, d: dict, unit: str, ci: Optional[float] = None) -> str:
         if not d:
             return f"| {name} | — |"
-        return (f"| {name} | avg {d['avg']}{unit} · p50 {d['p50']}{unit} "
+        return (f"| {name} | avg {_fmt_ci(d['avg'], ci)}{unit} · p50 {d['p50']}{unit} "
                 f"· p95 {d['p95']}{unit} · peak {d['peak']}{unit} |")
 
     L.append("## Latency & throughput\n")
     L.append("| metric | value |")
     L.append("|---|---|")
-    L.append(statline("TTFT (req→first content token)", tot["ttft_s"], "s"))
+    L.append(statline("TTFT (req→first content token)", tot["ttft_s"], "s",
+                      _recorded_ci95(tot, tot, "ttft_s")))
     L.append(statline("TTFT (req→first reasoning token)", _ttft_reasoning_stats(run), "s"))
-    L.append(statline("total latency", tot["total_s"], "s"))
-    L.append(statline("gen tok/s (all completion tokens)", tot["gen_tps"], ""))
+    L.append(statline("total latency", tot["total_s"], "s",
+                      _recorded_ci95(tot, tot, "total_s")))
+    L.append(statline("gen tok/s (all completion tokens)", tot["gen_tps"], "",
+                      _recorded_ci95(tot, tot, "gen_tps")))
     L.append(statline("decode tok/s (content only)", tot["decode_tps"], ""))
     L.append(statline("overall tok/s (incl. TTFT)", tot["overall_tps"], ""))
+    if tot.get("ci95_method") == _CI95_METHOD:
+        L.append("\n95% CIs use complete matched repeat means (Student-t, df capped "
+                 "at 30); absent with fewer than two repeats or incomplete measurements.")
     L.append("")
     L.append(f"tokens — prompt: **{tot['prompt_tokens']}** · completion: "
              f"**{tot['completion_tokens']}** · total: **{tot['total_tokens']}**\n")
 
     L.append("## Resources (mean/peak over run)\n")
     rc = tot.get("resources_run") or {}
+    if "chips" not in rc:  # re-rendering a pre-aggregation run.json
+        rc = aggregate_run_resources(run["tasks"])
     L.append("| metric | value |")
     L.append("|---|---|")
-    chips = None
-    for r in run["tasks"]:
-        res = r.get("resources") or {}
-        if res.get("chips"):
-            chips = res["chips"]
-            break
+    chips = rc.get("chips")
     if chips:
         for c in chips:
             L.append(f"| NPU {c['chip']} AICore % | "
@@ -3633,9 +3827,9 @@ def console_summary(run: dict, log: Callable[[str], None] = print) -> None:
         passed = _ansi(f"{s['passed']}/{s['n']} pass", "green")
         failed = _ansi(f"{s['failed']} fail", "red") if s['failed'] else "0 fail"
         log(f"  {suite:<14} {passed} ({pr}%) {failed}{extra}  "
-            f"ttft avg {_fmt_ci(s['ttft_s'].get('avg'), s.get('ttft_s_ci95'))}s  "
-            f"total avg {_fmt_ci(s['total_s'].get('avg'), s.get('total_s_ci95'))}s  "
-            f"gen {_fmt_ci(s['gen_tps'].get('avg'), s.get('gen_tps_ci95'))} tok/s "
+            f"ttft avg {_fmt_ci(s['ttft_s'].get('avg'), _recorded_ci95(tot, s, 'ttft_s'))}s  "
+            f"total avg {_fmt_ci(s['total_s'].get('avg'), _recorded_ci95(tot, s, 'total_s'))}s  "
+            f"gen {_fmt_ci(s['gen_tps'].get('avg'), _recorded_ci95(tot, s, 'gen_tps'))} tok/s "
             f"(content {s['decode_tps'].get('avg')})")
     log(f"tokens: {tot['prompt_tokens']} prompt / {tot['completion_tokens']} completion "
         f"/ {tot['total_tokens']} total")
@@ -3689,8 +3883,9 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--model", default=os.environ.get("LLMBENCH_MODEL", "qwen3.8"))
     pr.add_argument("--api-key", default=os.environ.get("LLMBENCH_API_KEY", "llmbench"))
     pr.add_argument("--suites", default="",
-                    help="comma-separated suite names or 'full' (all suites, "
-                         "including longctx; default excludes longctx)")
+                    help="comma-separated suite names, 'full' (all suites except "
+                         "extra 100k variants), or 'exhaustive' (includes variants); "
+                         "default excludes longctx")
     pr.add_argument("--tasks", default="", help="comma-separated task ids (default: all)")
     pr.add_argument("--repeat", type=int, default=1)
     pr.add_argument("--max-tokens", type=int, default=None,
@@ -3761,6 +3956,37 @@ def cmd_list(_: argparse.Namespace) -> None:
             print(f"  {t['id']:<28} {t['verify']['type']:<12} {bks:<26} {ctx}")
 
 
+def comparison_warnings(runs: list[tuple[str, dict]]) -> list[str]:
+    if len(runs) < 2:
+        return []
+    warnings = []
+    for index, (label, run) in enumerate(runs, 1):
+        if not (run.get("workload") or {}).get("fingerprint"):
+            warnings.append(f"run {index} ({label}): workload fingerprints unavailable; "
+                            "task definitions/scoring cannot be verified")
+
+    def ids(run: dict) -> set[str]:
+        return {r.get("task_id") or r["id"].split("#r", 1)[0] for r in run["tasks"]}
+
+    reference = runs[0][1]
+    ref_ids = ids(reference)
+    ref_workload = reference.get("workload") or {}
+    for index, (label, run) in enumerate(runs[1:], 2):
+        task_ids = ids(run)
+        if task_ids != ref_ids:
+            warnings.append(f"run {index} ({label}): task IDs differ from run 1; "
+                            f"only in run 1: {', '.join(sorted(ref_ids - task_ids)) or 'none'}; "
+                            f"only in run {index}: {', '.join(sorted(task_ids - ref_ids)) or 'none'}")
+        workload = run.get("workload") or {}
+        if ref_workload.get("fingerprint") and workload.get("fingerprint"):
+            changed = sorted(t for t in ref_ids & task_ids
+                             if ref_workload["tasks"].get(t) != workload["tasks"].get(t))
+            if changed or ref_workload["scoring_revision"] != workload["scoring_revision"]:
+                warnings.append(f"run {index} ({label}): task definitions/scoring differ "
+                                f"from run 1: {', '.join(changed) or 'scoring revision changed'}")
+    return warnings
+
+
 def cmd_compare(args: argparse.Namespace) -> None:
     runs = []
     for d in args.run_dirs:
@@ -3781,6 +4007,8 @@ def cmd_compare(args: argparse.Namespace) -> None:
 
     L: list[str] = []
     L.append("# llmbench compare\n")
+    for warning in comparison_warnings(runs):
+        L.append(f"> WARNING: {warning}\n")
     hdr = "| metric | " + " | ".join(label for label, _ in runs) + " |"
     L.append(hdr)
     L.append("|---|" + "---|" * len(runs))
@@ -3788,6 +4016,8 @@ def cmd_compare(args: argparse.Namespace) -> None:
     def row(name: str, vals: list[str]) -> None:
         L.append(f"| {name} | " + " | ".join(vals) + " |")
 
+    row("workload fingerprint", [(run.get("workload") or {}).get("fingerprint", "unknown")
+                                 for _, run in runs])
     for suite in suites:
         vals = []
         for _, run in runs:
@@ -3807,7 +4037,8 @@ def cmd_compare(args: argparse.Namespace) -> None:
         d = run["totals"].get(key) or {}
         if not d:
             return "—"
-        return f"avg {d.get('avg')} / p95 {d.get('p95')}"
+        ci = _recorded_ci95(run["totals"], run["totals"], key)
+        return f"avg {_fmt_ci(d.get('avg'), ci)} / p95 {d.get('p95')}"
 
     row("TTFT (s)", [avgp95(run, "ttft_s") for _, run in runs])
     row("TTFT-model (s)", [avgp95(run, "ttft_model_s") for _, run in runs])
@@ -3831,10 +4062,15 @@ def cmd_compare(args: argparse.Namespace) -> None:
                             f"/{run['totals']['n_tasks']}" for _, run in runs])
 
     L.append("")
-    L.append("_TTFT-model excludes CLI startup (use for cross-backend model latency). "
+    L.append("_TTFT-model measures request/spawn to first model-originated output; "
+             "CLI startup remains included and event granularity differs. "
              "Tokens: `server` = backend-reported (CLI backends include their harness "
              "system prompt, cumulative over the task's internal API calls); "
-             "`estimated` = ~4 chars/token of the task prompt only (dsh)._")
+             "`estimated` = ~4 chars/token of the task prompt only (dsh). "
+             "Matching fingerprints establish task definitions/scoring, not identical "
+             "model, server, or sampling settings. Shown ± intervals are Student-t 95% "
+             "half-widths over complete matched repeat means (df capped at 30); legacy "
+             "pooled-task intervals are omitted._")
 
     table = "\n".join(L)
     print(table)
