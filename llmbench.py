@@ -44,7 +44,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 SCHEMA = 1
 SCORING_REVISION = 1  # bump when shared verifier semantics change
 _CI95_METHOD = "repeat-means-student-t"

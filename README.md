@@ -32,7 +32,7 @@ Each `run` writes to `results/<timestamp>_<model>_<backend>/`:
 
 | file | what |
 |---|---|
-| `run.json` | machine-readable results (schema v1): config, host, per-task metrics, verdicts, resource aggregates, `metrics_legend` |
+| `run.json` | machine-readable results (schema v1): config, effective-workload/task fingerprints, host, per-task metrics, verdicts, resource aggregates, `metrics_legend` |
 | `report.md` | human-readable report (scorecard, latency/throughput, per-chip resources, per-task table) |
 | `tasks/<id>.md` | per-task prompt, reasoning, response, verdict |
 | `tasks/<id>.samples.jsonl` | raw per-interval resource samples |
@@ -59,7 +59,7 @@ Claude-specific plumbing (non-interactive agentic as root):
 
 Every backend shares the same `run` command surface. What differs per backend: (a) the CLI invocation and environment the harness assembles, (b) which suites are admissible, (c) the backend-specific flags, and (d) which shared flags actually take effect on the wire. The shared table below lists every flag with its full value space once; each backend table then covers its specifics and the differences.
 
-Current task inventory (59 tasks total): `smoke` 3 · `reasoning` 8 · `spatial` 8 · `ifeval` 8 · `coding` 8 · `tools` 8 · `agentic` 5 · `mullang` 8 · `longctx` 3 (opt-in). `list` prints them with verifiers, per-task backend gates, and — for the heavy tiers — the context window they need.
+Current task inventory (63 tasks total): `smoke` 3 · `reasoning` 8 · `spatial` 8 · `ifeval` 8 · `coding` 8 · `tools` 8 · `agentic` 5 · `mullang` 8 · `longctx` 7 (opt-in). `list` prints them with verifiers, per-task backend gates, and — for the heavy tiers — the context window they need.
 
 ### Shared `run` flags (all backends)
 
@@ -69,9 +69,9 @@ Current task inventory (59 tasks total): `smoke` 3 · `reasoning` 8 · `spatial`
 | `--endpoint` | any `http(s)://` URL (validated; fail-fast exit 2 otherwise), e.g. `http://127.0.0.1:8000/v1` | `$LLMBENCH_ENDPOINT` or `http://127.0.0.1:8000/v1` | the API root the backend talks to |
 | `--model` | any model id the endpoint serves | `$LLMBENCH_MODEL` or `qwen3.8` | for CLI backends also the model name handed to the CLI |
 | `--api-key` | any string | `$LLMBENCH_API_KEY` or `llmbench` | vLLM ignores it, but it is still sent |
-| `--suites` | comma-separated suite names, or `full` | all except `longctx` | `full` selects every suite, including heavy `longctx`; gated tasks on a non-admitted backend are logged as skipped, not errors |
+| `--suites` | comma-separated suite names, `full`, or `exhaustive` | all except `longctx` | `full` includes longctx except extra `needle-100k-*` variants; `exhaustive` adds those variants. Backend/context gates still apply |
 | `--tasks` | comma-separated task ids (see `list`), e.g. `reasoning/knights-knaves,coding/caesar` | all in the selected suites | implies the tasks' suites — this is how `longctx` is reachable |
-| `--repeat` | int ≥ 1 | `1` | aggregates with ≥ 2 samples gain 95 % CIs (`*_ci95`) |
+| `--repeat` | int ≥ 1 | `1` | ≥ 2 complete matched repeats enable Student-t 95% CIs over repeat means (`*_ci95`); task-to-task variation is not treated as repeatability |
 | `--max-tokens` | int | **unset** | **effective on `api` and `pi` only**. Optional output-budget override; omitted from API requests and pi's model overlay unless explicitly passed. API uses the server default; pi uses its native default (16,384 in pi 1.4.0, subject to context clamping). Only an explicit value adds an output reservation to context gating |
 | `--temperature` | float | **unset** | **effective on `api` only.** Unset = the parameter is *omitted from the request*, so the endpoint's own configured sampling applies. Pass `--temperature 0` for greedy decoding (what the recorded baselines used). Endpoints that reject the key outright (OpenAI-style reasoning models) are only benchmarkable while it is unset |
 | `--timeout` | float, seconds | `600` | per-task wall limit on every backend (`api` re-arms the socket timeout so a slow-but-trickling stream is still cut; CLIs kill the process tree); a timeout is an `error` (→ retried) |
@@ -90,7 +90,11 @@ Current task inventory (59 tasks total): `smoke` 3 · `reasoning` 8 · `spatial`
 | `list` | `python3 llmbench.py list` | every suite/task with verifier and backend gates |
 | `sample` | `python3 llmbench.py sample [--seconds S] [--interval I] [--container C]` | standalone resource monitor (defaults: 10 s, 2.0 s, env container) |
 | `report` | `python3 llmbench.py report <run_dir>` | re-render `report.md` from an existing `run.json` |
-| `compare` | `python3 llmbench.py compare <run_dir>... [--save FILE.md]` | side-by-side table (also printed); `--save` writes the file |
+| `compare` | `python3 llmbench.py compare <run_dir>... [--save FILE.md]` | side-by-side results with nonblocking workload mismatch/legacy warnings; `--save` preserves the warnings and table |
+
+### Workload identity and comparisons
+
+New runs record SHA-256 fingerprints for each task and the effective selected workload, plus a shared scoring revision. Fingerprints cover prompts, system instructions, tool schemas, setup files, verifier specifications, and task metadata; Python executable paths in test commands are normalized. Repeats, model names, endpoints, and sampling settings are not part of task identity. `compare` warns when observed task IDs differ, shared task definitions/scoring differ, or legacy fingerprints are unavailable. It never reconstructs historical fingerprints from today's source. Matching fingerprints do not establish identical model/server/sampling settings. Maintainers must bump `SCORING_REVISION` when shared verifier semantics change; task-definition changes are hashed automatically.
 
 ### Usage proxy — measuring true token cost for any backend
 
@@ -125,8 +129,9 @@ No CLI binary needed; streams `/chat/completions` directly.
 ```bash
 python3 llmbench.py run --backend api --suites smoke      # 3 tasks — sanity
 python3 llmbench.py run --backend api                    # 51 tasks (longctx opt-in; agentic is CLI-only)
-python3 llmbench.py run --backend api --suites full      # all suites, including the 3 heavy longctx tasks
-python3 llmbench.py run --backend api --suites longctx   # + the 3 heavy needle tasks
+python3 llmbench.py run --backend api --suites full      # 56 admissible tasks, including 5 longctx tasks
+python3 llmbench.py run --backend api --suites exhaustive # 58 admissible tasks, including all 7 longctx tasks
+python3 llmbench.py run --backend api --suites longctx   # 7 retrieval/aggregation/multi-hop tasks
 python3 llmbench.py run --backend api --suites longctx --context-tokens 131072  # gate to the served window
 python3 llmbench.py run --backend api --tasks reasoning/knights-knaves,coding/caesar
 python3 llmbench.py run --backend api --max-tokens 1024 --temperature 0.2 --suites smoke
@@ -137,7 +142,7 @@ python3 llmbench.py run --backend api --max-tokens 1024 --temperature 0.2 --suit
 | invocation | `POST <endpoint>/chat/completions` — streaming, `stream_options.include_usage`, `Bearer` auth. Works against any OpenAI-compatible engine (vLLM, llama.cpp `llama-server`, Ollama `:11434/v1`, cloud) — `/models` preflight warns if the endpoint is down or the model is unlisted |
 | backend-specific flags | — (none) |
 | reasoning | both delta field conventions captured — `reasoning` and `reasoning_content` (engines differ); lands in the task `.md` Reasoning section and sets `ttft_first_reasoning_s` |
-| suites | 8 of 9 (all except CLI-only `agentic`) — 54 admissible, 51 by default (longctx opt-in); the only backend for `tools`, reference for `longctx` |
+| suites | 8 of 9 (all except CLI-only `agentic`) — 56 with `full`, 58 with `exhaustive`, 51 by default (longctx opt-in); the only backend for `tools`, reference for `longctx` |
 | shared flags effective | `--max-tokens` ✓, `--temperature` ✓ when passed (the only backend for both; omitted from the request when the flag is unset), `--context-tokens` ✓ (screens over-sized tasks before sending) |
 | tokens / latency | server `usage` (final chunk); `ttft_s` = request → first content token — cleanest numbers, no harness overhead. If the engine reports no streamed usage, tokens fall back to the ~4 chars/token estimate (`token_source=estimate`, as on CLI backends) |
 
@@ -208,9 +213,11 @@ Requires the `pi` CLI on PATH.
 
 ```bash
 python3 llmbench.py run --backend pi --suites smoke
-python3 llmbench.py run --backend pi                        # 51 tasks; only tools auto-skipped
-python3 llmbench.py run --backend pi --suites longctx        # 128k prompt rides pi's stdin
-python3 llmbench.py run --backend pi --tasks longctx/needle-128k
+python3 llmbench.py run --backend pi                        # 48 tasks; longctx opt-in, tools api-only
+python3 llmbench.py run --backend pi --suites full           # 53 admissible tasks
+python3 llmbench.py run --backend pi --suites exhaustive     # 55 admissible tasks
+python3 llmbench.py run --backend pi --suites longctx        # large prompts ride pi's stdin
+python3 llmbench.py run --backend pi --tasks longctx/needle-100k
 python3 llmbench.py run --backend pi --pi-tools read,bash --suites smoke
 python3 llmbench.py run --backend pi --pi-thinking off --suites smoke
 ```
@@ -220,7 +227,7 @@ python3 llmbench.py run --backend pi --pi-thinking off --suites smoke
 | invocation | `pi --mode json --no-session --provider llmbench --model <m> --api-key <k>` (`+ --append-system-prompt <sys>`, `--tools <list>`, `--thinking <level>` as applicable) `-- <prompt>`; prompts > 96 000 chars are piped via **stdin** instead of argv (Linux per-argument limit), system prompt travels inside that text |
 | per-run overlay | `PI_CODING_AGENT_DIR` = `<scratch>/.pi-agent` holding a self-contained `models.json` (provider `llmbench`, `api: openai-completions`, `maxTokens` included only for an explicit `--max-tokens`, `contextWindow` from `--context-tokens` or 262 144 when undeclared) → `~/.pi/agent` is never touched, no trust prompt |
 | backend-specific flags | `--pi-tools <list>` — pi's tool allowlist; entries are the built-in tool names `read,write,edit,bash,grep,find,ls` (glob patterns with `*` work; `+name`/`-name` add/remove against the default set; MCP tools stay enabled unless an entry starts with `mcp__`); default = pi's full default toolset. `--pi-thinking <level>` — `off`\|`minimal`\|`low`\|`medium`\|`high`\|`xhigh`\|`max`; on qwen-style vLLM models the level maps to `enable_thinking` (off = off, other = on); default = model default. Thinking text is captured in the task `.md` Reasoning section |
-| suites | 8 (all except api-only `tools`; includes `longctx`) = 51 tasks |
+| suites | 8 admissible (all except api-only `tools`), 53 tasks with `--suites full`, 55 with `--suites exhaustive`; 48 tasks by default (`longctx` opt-in) |
 | shared flags effective | `--max-tokens` ✓ when explicit (→ `maxTokens` in the generated `models.json`; otherwise pi's default applies), `--temperature` ✗, `--context-tokens` ✓ (selection gate, incl. pi's own scaffolding, and declared as pi's `contextWindow`) |
 | tokens / latency | server `usage` summed over the task's responses; `ttft_model_s` = first assistant event; fastest CLI observed, lowest prompt-token cost |
 
@@ -249,13 +256,13 @@ After any run: artifacts land in the run dir (see the table in Quick start), `re
 ## Metrics (see `metrics_legend` in run.json)
 
 - `ttft_s` — `api`: request sent → first **content** token. `cli`: spawn → first stdout byte (includes CLI startup)
-- `ttft_model_s` — request/spawn → first **model-originated** output (codex: first item event; claude: first assistant event; pi: first assistant event; opencode: first `text` event; dsh: final message, it buffers). Use this for cross-backend *model* latency — `ttft_s` on a CLI is mostly process startup
+- `ttft_model_s` — request/spawn → first **model-originated** output (`api`: earliest reasoning or content token; codex: first item event; claude/pi: first assistant event; opencode: first `text` event; dsh: buffered final message). CLI timings include startup, and differing event granularity limits direct model-latency comparisons
 - `ttft_first_reasoning_s` — `api`: request sent → first **reasoning** token (both `reasoning` and `reasoning_content` delta fields count; reasoning models stream thinking before content). CLI backends: degenerate (= `ttft_s`)
-- `gen_tps` — completion tokens / (end − `ttft_model_s`). For `api` this is the server decode rate (incl. reasoning); on CLI backends it also spans tool round-trips; suppressed when the window < 1 s (buffered CLIs)
+- `gen_tps` — completion tokens / (end − `ttft_model_s`). For `api`, `ttft_model_s` is the earliest reasoning or content token, so the rate includes both reasoning tokens and their generation time; on CLI backends it also spans tool round-trips; suppressed when the window < 1 s (buffered CLIs)
 - `decode_tps` — content chunks / (end − ttft) → content-only rate, `api` only (suppressed for windows < 250 ms)
 - `overall_tps` — completion tokens / total latency (incl. TTFT)
 - tokens — from server `usage` when the backend reports it (`token_source=server`: codex/claude/pi/opencode — cumulative over the task's internal API calls **including the harness system prompt**; api — the stream's usage chunk). Otherwise ~4 chars/token of the task prompt only (`token_source=estimate`, e.g. `dsh`, and `api` against engines with no streamed usage). `completion_tokens` **includes reasoning tokens**
-- **`passed` vs `content_ok`** — two readings of every scored task. `passed` is the strict contract verdict (the answer line must *be* the value). `content_ok` answers a different question: was the value delivered at all, ignoring markdown, quotes, a unit or a prose lead-in — `ANSWER: **408**`, `ANSWER: 408 items`, `ANSWER: A is the knight` all deliver. Only answer-shaped verifiers (`exact`, `answer`, `math`, `gridpath`, a tool task's `answer`) split the two; constraint, unittest, file and post-run verdicts mirror `passed` because their form *is* the content. Aggregates: `totals.n_content` and `suites.<s>.content/content_rate`; the console summary and `report.md` show `content` only where it exceeds the strict pass count (the `report.md` scorecard always shows the column, so older runs render `—`), `compare` gets a `value delivered` row, and a task `.md` says `(value delivered, answer line not exact)`. Strict scoring is unchanged, so pre-0.2.0 baselines stay comparable. `content_ok` is a formatting signal, never a correctness claim — `ANSWER: A is the knave` reads as delivered
+- **`passed` vs `content_ok`** — two readings of every scored task. `passed` is the strict contract verdict (the answer line must *be* the value). `content_ok` answers a different question: was the value delivered at all, ignoring markdown, quotes, a unit or a prose lead-in — `ANSWER: **408**`, `ANSWER: 408 items`, `ANSWER: A is the knight` all deliver. Only answer-shaped verifiers (`exact`, `answer`, `math`, `gridpath`, a tool task's `answer`) split the two; constraint, unittest, file and post-run verdicts mirror `passed` because their form *is* the content. Aggregates: `totals.n_content` and `suites.<s>.content/content_rate`; the console summary and `report.md` show `content` only where it exceeds the strict pass count (the `report.md` scorecard always shows the column, so older runs render `—`), `compare` gets a `value delivered` row, and a task `.md` says `(value delivered, answer line not exact)`. The split itself does not relax strict scoring; subsequent verifier corrections can change comparability, so check workload fingerprints and warnings. `content_ok` is a formatting signal, never a correctness claim — `ANSWER: A is the knave` reads as delivered
 
 The `api` backend is the reference for pure server metrics; CLI numbers include harness overhead. **Run backends sequentially when they share one endpoint** (e.g. this host's single vLLM) — parallel runs contend on the NPU and corrupt each other's latency/throughput.
 
@@ -267,11 +274,11 @@ A background thread samples at `--sample-interval` (default 2 s) during each tas
 - **System**: CPU %, RAM used/total, page cache (Cached+SReclaimable), swap.
 - **Process tree** (CLI backends): CPU % and RSS of the CLI process and all its descendants — attached via `set_root(pid)` right after spawn, so the sample window covers the whole agent run.
 
-Per-chip aggregates (avg/min/peak/p50/p95) land in each task's `resources` block and in the report's Resources section.
+Per-chip aggregates (avg/min/peak/p50/p95) land in each task's `resources` block. The report's Resources section merges all tasks using sample-weighted means and actual minima/peaks; it does not merge percentiles. Re-rendering older runs uses task-level sample counts where per-metric counts are unavailable.
 
 ## Suites
 
-All tasks are original and deterministic (no dataset downloads, no network needed). Select with `--suites` (comma-separated; default = all except `longctx`; use `--suites full` to include the heavy suite).
+All tasks are original and deterministic (no dataset downloads, no network needed). Select with `--suites` (comma-separated; default = all except `longctx`). `--suites full` includes five longctx tasks, retaining `needle-100k` but excluding all `longctx/needle-100k-*` variants. `--suites exhaustive` is full plus those variants, currently early/late. Explicit `--suites longctx` still selects all seven longctx tasks, and `--tasks` can explicitly request variants, including alongside `full`. Backend and context-budget gates always apply.
 
 | suite | tasks | what's scored | verifier |
 |---|---|---|---|
@@ -283,17 +290,19 @@ All tasks are original and deterministic (no dataset downloads, no network neede
 | `tools` | 8 | OpenAI-style tool calls: correct function, argument subsets, arithmetic expressions safe-eval'd, multi-call, and a "don't over-call" task | tool-call matcher (api backend only) |
 | `agentic` | 5 | CLI-only: create a file with exact content, sum a data file, shell-compute, script-and-run word count, fix a failing unit test in a provided repo | file-content / `ANSWER:` math / post-task command re-run (dsh, codex, claude, pi) |
 | `mullang` | 8 | prompts in zh / ja / ko / ar / ru / de / es / hi — word problems, a grid path (ru), a 2-sentence constraint (de), a knights-&-knaves (es), exact word count in Devanagari (hi, `script` check) | existing verifiers (math / gridpath / constraints / answer) + script check |
-| `longctx` | 3 | opt-in: needle retrieval in a deterministic filler log. Sizes are token-based and published per task as `min_context_tokens`: `needle-8k` ~8.7k tok, `multi-32k` ~34.5k tok (3 needles, order), `needle-128k` ~120.3k tok — the heavy tier is deliberately under 128k to leave output headroom; no output budget is imposed by default | `ANSWER:` exact/ordered (api + pi; prompts over the CLI per-argument limit ride pi's stdin) |
+| `longctx` | 7 | opt-in: five retrieval tasks plus numeric synthesis (`sum-32k`) and two-hop lookup (`hops-32k`) with decoys. The existing `needle-8k`, `multi-32k`, and resized `needle-100k` prompts are unchanged by this expansion. `needle-100k-early`, `needle-100k`, and `needle-100k-late` place needles at ~10/50/90% line depth with seeds 304/303/305; this is coverage variation, not an isolated depth experiment. Prompt estimates: ~8.7k / ~34.5k / ~103.2k tokens. All tiers fit the conservative gate for a 128,000/131,072-token window plus pi scaffolding and an explicit 16,384-token output reservation; the heaviest needs ~122.8k estimated tokens. Actual counts depend on the tokenizer; unset output budgets guarantee no headroom | `ANSWER:` exact/ordered or numeric (api + pi; large pi prompts use stdin) |
 
-`python3 selftest.py` runs fast offline checks: the verifier self-tests plus characterization probes for the CLI backends (argv/env/overlay), the api streaming parser and the strict/content verdict split (no model, no network).
+Test scripts live in `tests/`. From the repository root, `python3 -m tests.selftest` runs fast offline checks: the verifier self-tests plus characterization probes for the CLI backends (argv/env/overlay), the api streaming parser and the strict/content verdict split (no model, no network). `python3 -m unittest discover -s tests -v` runs the scoring, streaming, CLI lifecycle, resource, workload-identity, repeat-statistics, and long-context regressions.
+
+Coding and agentic tasks execute generated code or shell commands as the local user. Use an isolated disposable host. Embedded test suites require a successful exit, the expected nonzero test count, an out-of-band runner summary, and unchanged protected test files before and after execution. These are integrity checks, not a security sandbox. JSON-only tasks reject fences/prose and validate integer and list-item types; tool tasks validate required argument types and requested values. Corrected scores for these tasks are not directly comparable to older scores.
 
 ### What each suite actually scores
 
-Of the 59 tasks, 41 decide on the **reply text** and 18 on **behavior** — which is why decoding temperature moves a pass rate at all (counts come from the verifier types, not from the suite names):
+Of the 63 tasks, 45 decide on the **reply text** and 18 on **behavior** — which is why decoding temperature moves a pass rate at all (counts come from the verifier types, not from the suite names):
 
 | verdict class | tasks | where | breaks when the model |
 |---|---|---|---|
-| value on the `ANSWER:` line (11 `answer` + 17 `math`) | 28 | smoke, reasoning, spatial, agentic, mullang, longctx | decorates or explains it → strict fail, `content_ok` pass |
+| value on the `ANSWER:` line (14 `answer` + 18 `math`) | 32 | smoke, reasoning, spatial, agentic, mullang, longctx | decorates or explains it → strict fail, `content_ok` pass |
 | move string (`gridpath`) | 2 | spatial (`grid-path`), mullang (`ru-grid`) | writes `up, up, right` instead of `UURR` |
 | whole-reply form (10 `constraints` + 1 `exact`) | 11 | ifeval (8), mullang (`de-constraints`, `hi-words`), `smoke/pong` | adds any prose: word/sentence/line counts, casing, banned chars, first line, JSON shape and the single-word reply all read the **entire** reply |
 | workspace behavior (8 `code` + 1 `file` + 1 `run`) | 10 | coding (8), agentic (`file-create`, `fix-bug`) | nothing — phrasing is irrelevant, only what the code/file does |
@@ -306,9 +315,10 @@ Practical consequence: **greedy (`--temperature 0`) measures reasoning plus ters
 - **Preflight** — before the first task, every `run` does a best-effort `GET <endpoint>/models`: a dead endpoint or an unlisted model surfaces as one warning line instead of N retried task errors. It never blocks the run (an engine may not implement `/models`, or may serve the model under an alias the list does not show).
 - `--retries N` (default 1) — re-attempt a task that **errors** (transport/ crash), not one that merely fails its verifier (a fail is a real verdict). A deterministic client-side rejection (HTTP 4xx other than 408/425/429 — context too long, unsupported parameter) is **not** retried: replaying the same body only costs another round trip. Each task records its `attempts` and its `retryable` flag; the scratch dir is wiped between attempts so a crashed run's half-written `solution.py` can't leak into a retry.
 - **Context gating** — with `--context-tokens N` declared, tasks that carry a prompt footprint (`longctx` tiers, see `list`) plus any explicit `--max-tokens` reservation that cannot fit inside N are skipped up front, one logged line per task spelling out its own arithmetic (`prompt est + pi scaffold est + --max-tokens = need, > N declared, short by M`), and recorded the same way in `run.json` as `config.context_skipped`. With `--max-tokens` unset, the gate reserves zero output tokens and checks only prompt plus scaffolding; it cannot guarantee room for the backend/server's output budget. No engine-specific probing, no error string parsing: the harness never guesses a server's window. The estimate divides chars by **3.8 with a 2 % margin**, calibrated on the reference deployment (served 3.79–3.82 chars/token) — tokenizers that pack this filler denser (gpt-oss-20b measured **4.4–4.7**, i.e. the estimate runs 21–26 % high there) can therefore be screened out while they would actually fit. The gate is a pessimist on purpose: leave it at `0` to send everything, lower `--max-tokens`, or declare the window you really serve.
+- **Transport/process integrity** — an API stream must reach `[DONE]` or a finish reason before EOF; `[DONE]` ends reading immediately. Premature EOF is a retryable transport error. A nonzero CLI exit is an error even if partial answer text exists, and large stdin writes share the task deadline.
 - **No silent verdicts** — a response with no content and no tool call is scored, never passed by default: reasoning but no answer (`finish_reason= length`) is a `fail` with `truncated: true` and a hint to raise `--max-tokens`; a completely empty response is an `error`. Tasks whose verifier reads the workspace (`file`, `run`, `code`) are still scored when the agent said nothing but did the work.
 - `--concurrency N` (default 1) — run N tasks in flight (load mode). Each task keeps its own resource sampler, so per-task NPU/CPU samples stay attributed; the shared endpoint is the thing under load.
-- `--repeat N` — repeat every task N times. Aggregates then carry a 95% CI (`*_ci95` fields in `run.json`; `±` in the console summary) so single-run wiggles are distinguishable from signal.
+- `--repeat N` — repeat every task N times. For each metric, a CI requires at least two complete repeats with the same task IDs, no task errors, and no missing metric values or duplicate task/repeat rows. Compute one mean per repeat, then a Student-t 95% half-width across those means (`totals.ci95_method=repeat-means-student-t`, `*_ci95`; `±` in summaries, reports, and comparisons). Degrees of freedom are conservatively capped at 30. The approximation assumes independent, approximately normal repeat means and measures fixed-workload repeatability, not accuracy uncertainty or variation between tasks. Missing intervals are `null`, including every single-repeat run. Legacy pooled-task intervals are not displayed as repeatability estimates; historical files remain unchanged.
 
 ## Notes / host facts
 
