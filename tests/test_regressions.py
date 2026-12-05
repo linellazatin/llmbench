@@ -310,6 +310,21 @@ class CliFailureTests(unittest.TestCase):
 
 
 class ToolScoringTests(unittest.TestCase):
+    def test_search_requests_current_information_and_preserves_call_contract(self):
+        task = task_named("tools", "search")
+        self.assertEqual(task["prompt"], "Search the web for the latest stable Python release.")
+        old = dict(task, prompt="Find out who the first person to walk on the moon was.")
+        self.assertNotEqual(L.task_fingerprint(task), L.task_fingerprint(old))
+        for calls, expected in (([{"name": "search_web", "args": {"query": "latest Python release"}}], True),
+                                ([{"name": "search_web", "args": {"query": ""}}], True),
+                                ([], False),
+                                ([{"name": "search_web", "args": {}}], False),
+                                ([{"name": "search_web", "args": {"query": 42}}], False)):
+            with self.subTest(calls=calls):
+                verdict = L.check_toolcall({"response": "Python", "tools": task["tools"],
+                                            "tool_calls": calls}, task["verify"])
+                self.assertEqual(verdict["passed"], expected)
+
     def test_calls_must_match_the_advertised_argument_schema(self):
         for name, tool, args in (("search", "search_web", {}),
                                  ("search", "search_web", {"query": 42}),
