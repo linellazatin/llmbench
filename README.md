@@ -301,6 +301,8 @@ Coding and agentic tasks execute generated code or shell commands as the local u
 
 ### What each suite actually scores
 
+`tools/search` explicitly requests a web search for the latest stable Python release. It scores the first `search_web` call and argument schema, not query relevance or a search result; no real search runs. The prompt change in 0.4.1 changes the task fingerprint, so comparisons with earlier runs warn.
+
 Of the 63 tasks, 45 decide on the **reply text** and 18 on **behavior** — which is why decoding temperature moves a pass rate at all (counts come from the verifier types, not from the suite names):
 
 | verdict class | tasks | where | breaks when the model |

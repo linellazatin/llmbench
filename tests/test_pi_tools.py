@@ -143,7 +143,7 @@ class PiToolIntegrationTests(unittest.TestCase):
             ("weather", [("get_weather", '{}')], False),
             ("weather", [("get_weather", '{"city":42}')], False),
             ("calc-eval", [("calculate", '{"expression":"128*46"}')], True),
-            ("search", [("search_web", '{"query":"first moon walk"}')], True),
+            ("search", [("search_web", '{"query":"latest stable Python release"}')], True),
             ("email", [("send_email", '{"to":"alice@example.com","subject":"Meeting moved","body":"The meeting is now at 3pm."}')], True),
             ("booking", [("create_reservation", '{"name":"Bob Stone","date":"2026-08-14","guests":4}')], True),
             ("two-stocks", [("get_stock_price", '{"symbol":"AAPL"}'),

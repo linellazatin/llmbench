@@ -44,7 +44,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 SCHEMA = 1
 SCORING_REVISION = 1  # bump when shared verifier semantics change
 _CI95_METHOD = "repeat-means-student-t"
@@ -2816,7 +2816,7 @@ TOOLS_TASKS: list[dict] = [
              {"name": "calculate",
               "args_eval": {"key": "expression", "expect": 5888}}]},
          system=TOOL_SYSTEM, tools=[T_CALC]),
-    task("tools/search", "Find out who the first person to walk on the moon was.",
+    task("tools/search", "Search the web for the latest stable Python release.",
          {"type": "toolcall", "calls": [{"name": "search_web"}]},
          system=TOOL_SYSTEM, tools=[T_SEARCH]),
     task("tools/email", "Email alice@example.com with subject 'Meeting moved' "

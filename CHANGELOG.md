@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.1
+
+### Changed
+
+- Updated `tools/search` to request an explicit web search for the latest stable Python release. Its call scoring is unchanged; its task fingerprint changes, so comparisons with older runs warn.
+
 ## 0.4.0
 
 ### Added
