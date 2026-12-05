@@ -44,7 +44,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
-VERSION = "0.4.1"
+VERSION = "0.4.2"
 SCHEMA = 1
 SCORING_REVISION = 1  # bump when shared verifier semantics change
 _CI95_METHOD = "repeat-means-student-t"
@@ -494,6 +494,107 @@ class ResourceSampler:
             th.join(timeout=35)
 
 
+def lgt_address(value: str) -> str:
+    match = re.fullmatch(r"(?:\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+):(\d+)", value)
+    if not match or not 1 <= int(match.group(1)) <= 65535:
+        raise argparse.ArgumentTypeError("expected wrapper host:port")
+    return value
+
+
+class RemoteResourceSampler(ResourceSampler):
+    """Read independently cached host snapshots from a configured wrapper."""
+
+    def __init__(self, interval: float, address: str):
+        self.interval = max(0.2, interval)
+        self.address = lgt_address(address)
+        self.samples = []
+        self._stop = threading.Event()
+        self._threads = []
+        self._tree = None
+        self._sys_last = None
+        self._last_snapshot = None
+        self._seen_snapshots = set()
+        self.error = None
+        self.errors = []
+
+    def set_root(self, pid: int) -> None:
+        pass  # the local CLI process is not the remote model host
+
+    def _sys_cpu(self) -> Optional[float]:
+        return None  # do not read the client host for a remote sample
+
+    def _get(self, path: str) -> dict:
+        conn = http.client.HTTPConnection(self.address, timeout=1)
+        try:
+            conn.request("GET", path)
+            response = conn.getresponse()
+            if response.status != 200:
+                raise ValueError(f"HTTP {response.status}")
+            data = response.read(1048577)
+            if len(data) > 1048576:
+                raise ValueError("snapshot too large")
+            value = json.loads(data)
+            if not isinstance(value, dict):
+                raise ValueError("invalid snapshot")
+            return value
+        finally:
+            conn.close()
+
+    def _sample_once(self) -> Optional[dict]:
+        try:
+            health = self._get("/health")
+            age = health.get("snapshotAge")
+            if (health.get("collector") != "running" or health.get("error")
+                    or type(age) not in (int, float)
+                    or not math.isfinite(age) or age < 0 or age > max(5, self.interval * 3)):
+                raise ValueError("collector unhealthy or snapshot stale")
+            data = self._get("/stats")
+            stamp = data.get("updatedAt")
+            if not isinstance(stamp, str):
+                raise ValueError("missing snapshot timestamp")
+            parsed = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                raise ValueError("snapshot timestamp lacks timezone")
+            if self._last_snapshot is not None and parsed < self._last_snapshot:
+                self._last_snapshot = parsed
+                raise ValueError("snapshot timestamp moved backwards; rebaselining")
+            if parsed in self._seen_snapshots or parsed == self._last_snapshot:
+                return None
+            self._last_snapshot = parsed
+            self._seen_snapshots.add(parsed)
+            def number(obj, key):
+                v = obj.get(key) if isinstance(obj, dict) else None
+                return v if type(v) in (int, float) and math.isfinite(v) and v >= 0 else None
+            cpu, mem = data.get("cpu") or {}, data.get("memory") or {}
+            total, free = number(mem, "total"), number(mem, "free")
+            used = (total - free) / 1024 if total and free is not None and free <= total else None
+            swap = number(mem, "swap_used")
+            cached = number(mem, "cached")
+            chips = []
+            for i, gpu in enumerate(data.get("gpu") or []):
+                if not isinstance(gpu, dict):
+                    continue
+                chips.append({"chip": str(gpu.get("pci_addr") or gpu.get("backend_dev") or i),
+                              "core_pct": number(gpu, "util"), "mem_used_mb": number(gpu, "vram_used"),
+                              "power_w": number(gpu, "power")})
+            self.error = None
+            return {"ts": time.time(), "snapshot_at": stamp, "npu": chips,
+                    "sys_cpu_pct": number(cpu, "util"), "ram_used_gb": used,
+                    "ram_total_gb": total / 1024 if total else None,
+                    "page_cache_gb": None, "file_cache_gb": cached / 1024 if cached is not None else None,
+                    "swap_used_gb": swap / 1024 if swap is not None else None}
+        except (OSError, ValueError, TypeError, KeyError, http.client.HTTPException) as e:
+            self.error = f"remote resource sampler: {type(e).__name__}: {e}"
+            if self.error not in self.errors:
+                self.errors.append(self.error)
+            return None
+
+    def start(self) -> None:
+        th = threading.Thread(target=self._loop, daemon=True)
+        th.start()
+        self._threads.append(th)
+
+
 def aggregate_resources(samples: list[dict], accelerator: str = "none") -> dict:
     """Reduce raw samples to mean/peak aggregates (GB, %, MB)."""
     if not samples:
@@ -530,13 +631,14 @@ def aggregate_resources(samples: list[dict], accelerator: str = "none") -> dict:
         "sample_count": len(samples),
         "sample_counts": {key: sum(s.get(key) is not None for s in samples)
                           for key in ("sys_cpu_pct", "ram_used_gb", "page_cache_gb",
-                                      "swap_used_gb")},
+                                      "file_cache_gb", "swap_used_gb")},
         "accelerator": accelerator,
         "chips": chips_out or None,
         "sys_cpu_pct": stats([s.get("sys_cpu_pct") for s in samples]),
         "ram_used_gb": stats([s.get("ram_used_gb") for s in samples]),
         "ram_total_gb": (samples[0].get("ram_total_gb") if samples else None),
         "page_cache_gb": stats([s.get("page_cache_gb") for s in samples]),
+        "file_cache_gb": stats([s.get("file_cache_gb") for s in samples]),
         "swap_used_gb": stats([s.get("swap_used_gb") for s in samples]),
         "proc_cpu_pct": stats([s.get("cpu_pct") for s in samples if s.get("cpu_pct") is not None]),
         "proc_rss_mb": stats([s.get("rss_mb") for s in samples if s.get("rss_mb") is not None]),
@@ -581,7 +683,7 @@ def aggregate_run_resources(task_results: list[dict]) -> dict:
             "chip_core_pct_avg": round(statistics.fmean(core), 2) if core else None,
             "chip_hbm_used_peak_gb": max(hbm) if hbm else None,
             **{key: merge(entries, key) for key in (
-                "sys_cpu_pct", "ram_used_gb", "page_cache_gb", "swap_used_gb")}}
+                "sys_cpu_pct", "ram_used_gb", "page_cache_gb", "file_cache_gb", "swap_used_gb")}}
 
 
 # ---------------------------------------------------------------------------
@@ -1212,8 +1314,11 @@ class ChatResult:
     completion_tokens: Optional[int] = None
     total_tokens: Optional[int] = None
     finish_reason: Optional[str] = None
-    content_chunks: int = 0      # ~content tokens (server streams 1 chunk/token)
-    reasoning_chunks: int = 0    # ~reasoning tokens
+    content_chunks: int = 0      # stream deltas, not necessarily tokens
+    reasoning_chunks: int = 0
+    content_intervals: int = 0
+    content_interval_seconds: float = 0.0
+    _content_last_at: Optional[float] = None
     tool_calls: list = field(default_factory=list)  # [{id, name, args}]
     error: Optional[str] = None
     retryable: bool = True       # False = deterministic client-side rejection
@@ -1364,16 +1469,24 @@ class ApiBackend:
         delta = choice.get("delta") or {}
         rc = delta.get("reasoning") or delta.get("reasoning_content")
         if rc:
+            res._content_last_at = None
             if res.ttft_first_reasoning_s is None:
                 res.ttft_first_reasoning_s = time.monotonic() - t0
             res.reasoning += rc
             res.reasoning_chunks += 1
         c = delta.get("content")
         if c:
+            now = time.monotonic()
             if res.ttft_first_content_s is None:
-                res.ttft_first_content_s = time.monotonic() - t0
+                res.ttft_first_content_s = now - t0
+            if res._content_last_at is not None and now > res._content_last_at:
+                res.content_intervals += 1
+                res.content_interval_seconds += now - res._content_last_at
+            res._content_last_at = now
             res.text += c
             res.content_chunks += 1
+        if delta.get("tool_calls"):
+            res._content_last_at = None
         for tcall in delta.get("tool_calls") or []:
             idx = tcall.get("index", 0)
             d = tc_acc.setdefault(idx, {"id": None, "name": "", "args": ""})
@@ -1422,12 +1535,18 @@ class ApiBackend:
             ttft_model_s=min((v for v in (r.ttft_first_content_s,
                                           r.ttft_first_reasoning_s) if v is not None),
                              default=None),
-            ttft_first_reasoning_s=r.ttft_first_reasoning_s, total_s=r.total_s,
+            ttft_first_reasoning_s=r.ttft_first_reasoning_s,
+            ttft_first_text_event_s=r.ttft_first_content_s,
+            content_delta_rate=(round(r.content_intervals / r.content_interval_seconds, 2)
+                                if r.content_interval_seconds >= 0.25 else None),
+            total_s=r.total_s,
             prompt_tokens=r.prompt_tokens, completion_tokens=r.completion_tokens,
             total_tokens=r.total_tokens, token_source=token_source,
             finish_reason=r.finish_reason, error=r.error, tool_calls=r.tool_calls,
             content_chunks=r.content_chunks, reasoning_chunks=r.reasoning_chunks,
             retryable=r.retryable)
+        o._api_content_intervals = r.content_intervals
+        o._api_content_interval_seconds = r.content_interval_seconds
         return o
 
 
@@ -1447,6 +1566,8 @@ class TaskOutcome:
     ttft_s: Optional[float] = None            # request sent -> first output
     ttft_model_s: Optional[float] = None      # -> first MODEL-originated output
     ttft_first_reasoning_s: Optional[float] = None
+    ttft_first_text_event_s: Optional[float] = None
+    content_delta_rate: Optional[float] = None
     total_s: float = 0.0
     prompt_tokens: Optional[int] = None
     completion_tokens: Optional[int] = None
@@ -1517,6 +1638,7 @@ class CliBackend:
         outcome._pi_tools_mode = self.name == "pi" and bool(t.get("tools"))
         outcome._est_prompt = self.full_prompt(t)  # per-outcome; self._prompt races under --concurrency > 1
         stdin_text = self.stdin_for(t)
+        t0 = time.monotonic()
         proc = subprocess.Popen(
             cmd, cwd=scratch, env=env,
             stdin=subprocess.PIPE if stdin_text is not None
@@ -1525,7 +1647,6 @@ class CliBackend:
         th = eth = ith = None
         try:
             set_root(proc.pid)
-            t0 = time.monotonic()
             deadline = t0 + cfg.timeout
 
             q: "queue.Queue" = queue.Queue()
@@ -1620,6 +1741,15 @@ class CliBackend:
             outcome.total_s = time.monotonic() - t0
             if outcome.ttft_model_s is not None:  # parse_line stored a monotonic clock value
                 outcome.ttft_model_s = round(outcome.ttft_model_s - t0, 3)
+            if self.name == "pi":
+                for attr, target in (("_pi_first_reasoning_at", "ttft_first_reasoning_s"),
+                                     ("_pi_first_text_at", "ttft_first_text_event_s")):
+                    stamp = getattr(outcome, attr, None)
+                    if stamp is not None:
+                        setattr(outcome, target, round(stamp - t0, 3))
+                seconds = getattr(outcome, "_pi_text_seconds", 0.0)
+                if seconds >= 0.25:
+                    outcome.content_delta_rate = round(outcome._pi_text_intervals / seconds, 2)
             if outcome._pi_tools_mode:
                 outcome._pi_tools_ready = os.path.isfile(os.path.join(scratch, "llmbench-tools-ready"))
             self.finalize(outcome)
@@ -1926,6 +2056,14 @@ class ClaudeBackend(CliBackend):
                 pass
 
 
+def _pi_usage_present(usage: Any) -> bool:
+    """Pi normalizes missing provider usage to an all-zero usage object."""
+    keys = ("input", "output", "cacheRead", "cacheWrite", "totalTokens")
+    return (isinstance(usage, dict)
+            and all(k not in usage or (type(usage[k]) is int and usage[k] >= 0) for k in keys)
+            and any(usage.get(k, 0) > 0 for k in keys))
+
+
 class PiBackend(CliBackend):
     """pi --mode json — one-shot JSONL session events (assistant messages,
     usage, tool results). The per-run agent dir under scratch
@@ -2032,9 +2170,31 @@ class PiBackend(CliBackend):
                 outcome.ttft_model_s = time.monotonic()
         elif et == "message_update":
             u = ev.get("usage") or {}
-            if u.get("input") or u.get("output") or u.get("totalTokens"):
+            if _pi_usage_present(u):
                 outcome._pi_pending_usage = u
             nested = ev.get("assistantMessageEvent") or {}
+            kind = nested.get("type")
+            if not (getattr(outcome, "_pi_tools_mode", False) and getattr(outcome, "_pi_first_response", False)):
+                if kind in ("thinking_delta", "text_delta") and nested.get("delta"):
+                    now = time.monotonic()
+                    if kind == "thinking_delta":
+                        outcome._pi_thinking_deltas = getattr(outcome, "_pi_thinking_deltas", 0) + 1
+                        if not hasattr(outcome, "_pi_first_reasoning_at"):
+                            outcome._pi_first_reasoning_at = now
+                        outcome._pi_text_last = None
+                    else:
+                        outcome._pi_text_deltas = getattr(outcome, "_pi_text_deltas", 0) + 1
+                        if not hasattr(outcome, "_pi_first_text_at"):
+                            outcome._pi_first_text_at = now
+                        last = getattr(outcome, "_pi_text_last", None)
+                        index = nested.get("contentIndex")
+                        if last is not None and last[0] == index and now > last[1]:
+                            outcome._pi_text_seconds = getattr(outcome, "_pi_text_seconds", 0.0) + now - last[1]
+                            outcome._pi_text_intervals = getattr(outcome, "_pi_text_intervals", 0) + 1
+                        outcome._pi_text_last = (index, now)
+                elif kind in ("text_start", "text_end", "thinking_start", "thinking_end",
+                              "toolcall_start", "toolcall_delta", "toolcall_end"):
+                    outcome._pi_text_last = None
             if (getattr(outcome, "_pi_tools_mode", False)
                     and not getattr(outcome, "_pi_first_response", False)
                     and nested.get("type") == "toolcall_delta"):
@@ -2047,6 +2207,7 @@ class PiBackend(CliBackend):
                 # present) is authoritative and preferred
                 outcome._pi_thinking_buf += nested.get("delta", "")
         elif et == "message_end":
+            outcome._pi_text_last = None
             m = ev.get("message") or {}
             if m.get("role") != "assistant":
                 return
@@ -2075,20 +2236,32 @@ class PiBackend(CliBackend):
                             args = {"_raw": block["argumentsError"]}
                         outcome.tool_calls.append({"id": block.get("id"),
                                                    "name": block.get("name"), "args": args})
-                u = m.get("usage") or getattr(outcome, "_pi_pending_usage", None)
-                if u:
-                    outcome.prompt_tokens = u.get("input")
+                u = m.get("usage")
+                if not _pi_usage_present(u):
+                    u = getattr(outcome, "_pi_pending_usage", None)
+                if _pi_usage_present(u):
+                    outcome.prompt_tokens = sum(u.get(k, 0) for k in ("input", "cacheRead", "cacheWrite"))
                     outcome.completion_tokens = u.get("output")
+                    outcome.token_source = "server"
+                else:
+                    outcome._pi_usage_missing = True
+                return
+            if m.get("stopReason") in ("error", "aborted"):
+                outcome.error = m.get("errorMessage") or "pi model response failed"
                 return
             # per-response cumulative usage: prefer the authoritative
             # message_end.message.usage, else the last message_update.usage
-            u = m.get("usage") or outcome._pi_pending_usage
-            if u:
+            u = m.get("usage")
+            if not _pi_usage_present(u):
+                u = getattr(outcome, "_pi_pending_usage", None)
+            if _pi_usage_present(u):
                 outcome.prompt_tokens = (outcome.prompt_tokens or 0) \
-                    + u.get("input", 0)
+                    + sum(u.get(k, 0) for k in ("input", "cacheRead", "cacheWrite"))
                 outcome.completion_tokens = (outcome.completion_tokens or 0) \
                     + u.get("output", 0)
                 outcome.token_source = "server"
+            else:
+                outcome._pi_usage_missing = True
             blocks = m.get("content") or []
             text = "".join(b.get("text", "") for b in blocks
                            if isinstance(b, dict) and b.get("type") == "text")
@@ -2118,6 +2291,8 @@ class PiBackend(CliBackend):
 
     def finalize(self, outcome: TaskOutcome) -> None:
         outcome.text = outcome.text.strip()
+        if getattr(outcome, "_pi_usage_missing", False):
+            outcome.prompt_tokens = outcome.completion_tokens = outcome.total_tokens = None
         super().finalize(outcome)
         if (getattr(outcome, "_pi_tools_mode", False)
                 and not getattr(outcome, "_pi_tools_ready", False) and not outcome.error):
@@ -3152,6 +3327,7 @@ class RunConfig:
     pi_tools: str = ""  # --pi-tools pin; "" = pi's default toolset
     pi_thinking: str = ""  # --pi-thinking level; "" = pi/model default
     context_tokens: int = 0  # served window; 0 = unknown (no heavy-task gating)
+    lgtserver: str = ""  # optional remote resource wrapper
 
     @property
     def out_id(self) -> str:
@@ -3326,9 +3502,14 @@ def endpoint_preflight(cfg: "RunConfig",
 
 def run_suite(cfg: RunConfig, out_dir: str, log: Callable[[str], None] = print) -> dict:
     run_started = time.monotonic()
-    prober = NPUProber(cfg.npu_container)
-    log(f"[llmbench] accelerator sampler: {prober.backend or 'none'}"
-        + (f" (container {prober.container})" if prober.container else ""))
+    prober = None if cfg.lgtserver else NPUProber(cfg.npu_container)
+    if cfg.lgtserver:
+        log(f"[llmbench] resource sampler: llamagputop {cfg.lgtserver} (remote host)")
+        if cfg.npu_container:
+            log("[llmbench] --npu-container ignored for remote resource sampling")
+    else:
+        log(f"[llmbench] accelerator sampler: {prober.backend or 'none'}"
+            + (f" (container {prober.container})" if prober.container else ""))
 
     endpoint_preflight(cfg, log)
     backend = build_backend(cfg)
@@ -3364,6 +3545,7 @@ def run_suite(cfg: RunConfig, out_dir: str, log: Callable[[str], None] = print) 
             "context_tokens": cfg.context_tokens,
             "retries": cfg.retries, "concurrency": cfg.concurrency,
             "sample_interval_s": cfg.sample_interval, "warmup": cfg.warmup,
+            "lgtserver": cfg.lgtserver or None,
             "dsh_api_key_env": cfg.dsh_api_key_env,
             "codex_provider": cfg.codex_provider,
             "pi_tools": cfg.pi_tools,
@@ -3372,18 +3554,18 @@ def run_suite(cfg: RunConfig, out_dir: str, log: Callable[[str], None] = print) 
         },
         "host": host_facts(),
         "metrics_legend": {
-            "ttft_s": ("api: request sent -> first content token. "
+            "ttft_s": ("api: request sent -> first content delta. "
                         "cli: spawn -> first stdout byte (includes CLI startup)"),
             "ttft_model_s": ("request/spawn -> first MODEL-originated output "
                               "(api: earliest reasoning/content token; codex: first "
                               "item event; claude/pi: first assistant event; "
                               "opencode: first text event; dsh: buffered final message). "
                               "CLI timings include startup and differ in event granularity"),
-            "ttft_first_reasoning_s": ("api: request sent -> first reasoning token "
-                                       "(reasoning and reasoning_content deltas both "
-                                       "count). cli backends: degenerate (= ttft_s)"),
+            "ttft_first_reasoning_s": ("api: request to first reasoning delta; pi: spawn to first thinking delta; other CLI: unavailable"),
+            "ttft_first_text_event_s": "api: request to first content delta (same as ttft_s); pi: spawn to first text delta, including startup",
+            "content_delta_rate": "api/pi: nonempty text delta intervals / summed within-stream interval seconds; chunks/s, not tokens/s; origins and event granularity differ",
             "total_s": "api: request sent -> stream closed. cli: spawn -> process exit",
-            "decode_tps": "content chunks / (total - ttft) — content-only rate (api only)",
+            "decode_tps": "API content chunks / (total - first content); chunks/s, not guaranteed tokens/s",
             "gen_tps": "completion tokens / (total - ttft_model_s); includes tool round-trips on cli backends",
             "overall_tps": "completion tokens / total — incl. TTFT",
             "ci95": ("Student-t 95% half-width over complete matched repeat means, "
@@ -3474,7 +3656,16 @@ def run_suite(cfg: RunConfig, out_dir: str, log: Callable[[str], None] = print) 
 
     run["finished_at"] = now_iso()
     run["elapsed_s"] = time.monotonic() - run_started
+    remote_samples = {}
+    for task in run["tasks"]:
+        for sample in task.pop("_remote_samples", []):
+            stamp = datetime.fromisoformat(sample["snapshot_at"].replace("Z", "+00:00"))
+            remote_samples[stamp] = sample
     run["totals"] = compute_totals(run["tasks"])
+    if cfg.lgtserver:
+        summary = aggregate_resources(list(remote_samples.values()), "llamagputop")
+        run["totals"]["resources_run"] = aggregate_run_resources([{"resources": summary}])
+        run["totals"]["resources_run"]["sample_count"] = len(remote_samples)
     return run
 
 
@@ -3494,7 +3685,9 @@ def run_one_task(cfg: RunConfig, t: dict, backend: Any, prober: NPUProber,
         with open(os.path.join(scratch, fname), "w") as f:
             f.write(content)
 
-    sampler = ResourceSampler(cfg.sample_interval, prober)
+    remote = getattr(cfg, "lgtserver", "")
+    sampler = (RemoteResourceSampler(cfg.sample_interval, remote) if remote
+               else ResourceSampler(cfg.sample_interval, prober))
     sampler.start()
     t_start = time.monotonic()
     try:
@@ -3516,6 +3709,19 @@ def run_one_task(cfg: RunConfig, t: dict, backend: Any, prober: NPUProber,
         "status": "pass" if not result.error else "error",
         "response": result.text,
         "ttft_first_reasoning_s": result.ttft_first_reasoning_s,
+        "ttft_first_text_event_s": result.ttft_first_text_event_s,
+        "content_delta_rate": result.content_delta_rate,
+        "pi_stream_metrics": ({"source": "pi assistantMessageEvent", "clock": "monotonic, spawn-relative",
+                               "text_deltas": getattr(result, "_pi_text_deltas", 0),
+                               "thinking_deltas": getattr(result, "_pi_thinking_deltas", 0),
+                               "text_intervals": getattr(result, "_pi_text_intervals", 0),
+                               "text_interval_seconds": getattr(result, "_pi_text_seconds", 0.0)}
+                              if cfg.backend == "pi" else None),
+        "api_stream_metrics": ({"source": "API content deltas", "clock": "monotonic, request-relative",
+                                "text_deltas": result.content_chunks,
+                                "text_intervals": getattr(result, "_api_content_intervals", 0),
+                                "text_interval_seconds": getattr(result, "_api_content_interval_seconds", 0.0)}
+                               if cfg.backend == "api" else None),
         "ttft_s": result.ttft_s,
         "ttft_model_s": result.ttft_model_s,
         "total_s": round(result.total_s, 3),
@@ -3607,9 +3813,15 @@ def run_one_task(cfg: RunConfig, t: dict, backend: Any, prober: NPUProber,
             res["error"] = (f"empty response (finish_reason="
                             f"{result.finish_reason or 'n/a'})")
 
-    res["resources"] = aggregate_resources(
-        sampler.samples,
-        f"{prober.backend}" + (f" ({prober.container})" if prober.container else ""))
+    accelerator = ("llamagputop" if remote else
+                   f"{prober.backend}" + (f" ({prober.container})" if prober.container else ""))
+    res["resources"] = aggregate_resources(sampler.samples, accelerator)
+    if remote:
+        res["_remote_samples"] = sampler.samples
+        res["resources"]["source"] = f"llamagputop {remote}"
+        if sampler.errors:
+            res["resources"]["error"] = "; ".join(sampler.errors)
+            log(f"[llmbench] {res['resources']['error']}")
 
     # per-task artifacts
     task_dir = os.path.join(out_dir, "tasks")
@@ -3625,8 +3837,11 @@ def run_one_task(cfg: RunConfig, t: dict, backend: Any, prober: NPUProber,
                     f"- status: {_html_status(res['status'])}{status_note}\n"
                     f"- ttft: {r3(res['ttft_s'])}s (first reasoning: "
                     f"{r3(res.get('ttft_first_reasoning_s'))}s)  total: {res['total_s']}s\n"
-                    f"- gen: {res.get('gen_tps')} tok/s  decode(content): "
-                    f"{res.get('decode_tps')} tok/s  overall: {res.get('overall_tps')} tok/s\n"
+                    f"- gen: {res.get('gen_tps')} tok/s  API content chunks: "
+                    f"{res.get('decode_tps')} chunks/s  overall: {res.get('overall_tps')} tok/s\n"
+                    f"- first text event ({'request' if cfg.backend == 'api' else 'spawn'}-relative): {res.get('ttft_first_text_event_s')}s; "
+                    f"text delta intervals: {res.get('content_delta_rate')} chunks/s (not tokens/s)\n"
+                    f"- resource source: {res['resources'].get('source', 'local')}\n"
                     f"- tokens ({res['token_source']}): prompt {res.get('prompt_tokens')} / "
                     f"completion {res.get('completion_tokens')} / total "
                     f"{res.get('total_tokens')}\n\n")
@@ -3694,6 +3909,8 @@ def compute_totals(task_results: list[dict]) -> dict:
             "total_s": stats([r["total_s"] for r in rs]),
             "total_s_ci95": repeat_ci95(rs, "total_s"),
             "decode_tps": stats([r["decode_tps"] for r in rs]),
+            "ttft_first_text_event_s": stats([r.get("ttft_first_text_event_s") for r in rs]),
+            "content_delta_rate": stats([r.get("content_delta_rate") for r in rs]),
             "gen_tps": stats([r["gen_tps"] for r in rs]),
             "gen_tps_ci95": repeat_ci95(rs, "gen_tps"),
             "prompt_tokens": sum(r.get("prompt_tokens") or 0 for r in rs),
@@ -3717,6 +3934,8 @@ def compute_totals(task_results: list[dict]) -> dict:
         "total_s": stats([r["total_s"] for r in ok]),
         "total_s_ci95": repeat_ci95(task_results, "total_s"),
         "decode_tps": stats([r["decode_tps"] for r in ok]),
+        "ttft_first_text_event_s": stats([r.get("ttft_first_text_event_s") for r in ok]),
+        "content_delta_rate": stats([r.get("content_delta_rate") for r in ok]),
         "gen_tps": stats([r["gen_tps"] for r in ok]),
         "gen_tps_ci95": repeat_ci95(task_results, "gen_tps"),
         "overall_tps": stats([r["overall_tps"] for r in ok]),
@@ -3741,7 +3960,8 @@ def write_outputs(run: dict, out_dir: str, log: Callable[[str], None] = print) -
 
 
 def _ttft_reasoning_stats(run: dict) -> dict:
-    return stats([t.get("ttft_first_reasoning_s") for t in run["tasks"]])
+    return stats([t.get("ttft_first_reasoning_s") for t in run["tasks"]
+                  if t.get("status") in ("pass", "fail")])
 
 
 def _temp_label(v) -> str:
@@ -3769,7 +3989,7 @@ def render_report_md(run: dict) -> str:
                                 for d in cfg["context_skipped"])
                     if cfg.get("context_skipped") else ""))
     h = run["host"]
-    L.append(f"- host: {h.get('hostname')} · {h.get('arch')} · {h.get('cpu_cores')} cores "
+    L.append(f"- client host: {h.get('hostname')} · {h.get('arch')} · {h.get('cpu_cores')} cores "
              f"· {h.get('ram_total_gb')} GB RAM · accel: {h.get('accelerator')}\n")
 
     L.append("## Scorecard\n")
@@ -3798,14 +4018,21 @@ def render_report_md(run: dict) -> str:
     L.append("## Latency & throughput\n")
     L.append("| metric | value |")
     L.append("|---|---|")
-    L.append(statline("TTFT (req→first content token)", tot["ttft_s"], "s",
+    ttft_label = "TTFT (req→first content delta)" if cfg['backend'] == 'api' else "first CLI stdout (spawn-relative)"
+    L.append(statline(ttft_label, tot["ttft_s"], "s",
                       _recorded_ci95(tot, tot, "ttft_s")))
-    L.append(statline("TTFT (req→first reasoning token)", _ttft_reasoning_stats(run), "s"))
+    reason_label = "first reasoning delta (spawn-relative)" if cfg['backend'] == 'pi' else "TTFT (req→first reasoning delta)"
+    L.append(statline(reason_label, _ttft_reasoning_stats(run), "s"))
+    if cfg['backend'] == 'pi':
+        L.append(statline("first text delta (spawn-relative)", tot.get('ttft_first_text_event_s', {}), "s"))
+        L.append(statline("text stream (delta chunks/s; approximate)", tot.get('content_delta_rate', {}), ""))
+    elif cfg['backend'] == 'api':
+        L.append(statline("API text delta intervals/s (approximate)", tot.get('content_delta_rate', {}), ""))
     L.append(statline("total latency", tot["total_s"], "s",
                       _recorded_ci95(tot, tot, "total_s")))
     L.append(statline("gen tok/s (all completion tokens)", tot["gen_tps"], "",
                       _recorded_ci95(tot, tot, "gen_tps")))
-    L.append(statline("decode tok/s (content only)", tot["decode_tps"], ""))
+    L.append(statline("API content chunks/s (approximate)", tot["decode_tps"], ""))
     L.append(statline("overall tok/s (incl. TTFT)", tot["overall_tps"], ""))
     if tot.get("ci95_method") == _CI95_METHOD:
         L.append("\n95% CIs use complete matched repeat means (Student-t, df capped "
@@ -3815,6 +4042,11 @@ def render_report_md(run: dict) -> str:
              f"**{tot['completion_tokens']}** · total: **{tot['total_tokens']}**\n")
 
     L.append("## Resources (mean/peak over run)\n")
+    if cfg.get("lgtserver"):
+        L.append(f"Source: remote llamagputop `{cfg['lgtserver']}` (host-wide snapshots; power may cover only some meters).\n")
+        errors = sorted({t.get('resources', {}).get('error') for t in run['tasks'] if t.get('resources', {}).get('error')})
+        for error in errors:
+            L.append(f"Sampling warning: {error}\n")
     rc = tot.get("resources_run") or {}
     if "chips" not in rc:  # re-rendering a pre-aggregation run.json
         rc = aggregate_run_resources(run["tasks"])
@@ -3823,15 +4055,16 @@ def render_report_md(run: dict) -> str:
     chips = rc.get("chips")
     if chips:
         for c in chips:
-            L.append(f"| NPU {c['chip']} AICore % | "
+            L.append(f"| {'GPU' if cfg.get('lgtserver') else 'NPU'} {c['chip']} utilization % | "
                      f"{c['core_pct'].get('avg', '—')} avg · {c['core_pct'].get('peak', '—')} peak |")
-            L.append(f"| NPU {c['chip']} HBM used | "
+            L.append(f"| {'GPU' if cfg.get('lgtserver') else 'NPU'} {c['chip']} memory used | "
                      f"{c['mem_used_gb'].get('avg', '—')} GB avg · {c['mem_used_gb'].get('peak', '—')} GB peak |")
             if c.get("power_w"):
-                L.append(f"| NPU {c['chip']} power | {c['power_w'].get('avg', '—')} W avg |")
+                L.append(f"| {'GPU' if cfg.get('lgtserver') else 'NPU'} {c['chip']} power | {c['power_w'].get('avg', '—')} W avg |")
     for key, label in (("sys_cpu_pct", "CPU % (system)"),
                        ("ram_used_gb", "RAM used (GB)"),
                        ("page_cache_gb", "page cache (GB)"),
+                       ("file_cache_gb", "file cache, excluding reclaimable (GB)"),
                        ("swap_used_gb", "swap used (GB)")):
         d = rc.get(key) or {}
         if d:
@@ -3839,7 +4072,7 @@ def render_report_md(run: dict) -> str:
     L.append("")
 
     L.append("## Per-task\n")
-    L.append("| task | status | total s | ttft s | gen tok/s | dec tok/s | prompt tok | compl tok |")
+    L.append("| task | status | total s | ttft s | gen tok/s | API chunks/s | prompt tok | compl tok |")
     L.append("|---|---|---|---|---|---|---|---|")
     for r in run["tasks"]:
         ttft = r.get("ttft_s")
@@ -3905,19 +4138,27 @@ def console_summary(run: dict, log: Callable[[str], None] = print) -> None:
 # ---------------------------------------------------------------------------
 
 def cmd_sample(args: argparse.Namespace) -> None:
-    prober = NPUProber(args.container)
+    prober = None if args.lgtserver else NPUProber(args.container)
+    source = f"llamagputop {args.lgtserver}" if args.lgtserver else (prober.backend or 'none')
     print(f"[llmbench] sampling for {args.seconds}s every {args.interval}s "
-          f"(accel: {prober.backend or 'none'})")
-    sampler = ResourceSampler(args.interval, prober)
+          f"(accel: {source})")
+    if args.lgtserver and args.container:
+        print("[llmbench] --container ignored for remote resource sampling")
+    sampler = (RemoteResourceSampler(args.interval, args.lgtserver) if args.lgtserver
+               else ResourceSampler(args.interval, prober))
     sampler.start()
     try:
         time.sleep(args.seconds)
     except KeyboardInterrupt:
         pass
     sampler.stop()
-    agg = aggregate_resources(
-        sampler.samples,
-        f"{prober.backend}" + (f" ({prober.container})" if prober.container else ""))
+    accelerator = ("llamagputop" if args.lgtserver else
+                   f"{prober.backend}" + (f" ({prober.container})" if prober.container else ""))
+    agg = aggregate_resources(sampler.samples, accelerator)
+    if args.lgtserver:
+        agg["source"] = f"llamagputop {args.lgtserver}"
+        if sampler.errors:
+            agg["error"] = "; ".join(sampler.errors)
     print(json.dumps(agg, indent=2))
 
 
@@ -3974,6 +4215,8 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--concurrency", type=int, default=1,
                    help="tasks in flight at once (load mode; >1 shares the endpoint)")
     pr.add_argument("--sample-interval", type=float, default=2.0)
+    pr.add_argument("-lgts", "--lgtserver", type=lgt_address, default=None, metavar="SERVER:PORT",
+                    help="sample model-host resources from a llamagputop HTTP wrapper")
     pr.add_argument("--no-warmup", dest="warmup", action="store_false",
                     default=True,
                     help="skip the unscored warmup task (default: run one)")
@@ -3994,6 +4237,8 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--seconds", type=float, default=10.0)
     ps.add_argument("--interval", type=float, default=2.0)
     ps.add_argument("--container", default=os.environ.get("LLMBENCH_NPU_CONTAINER"))
+    ps.add_argument("-lgts", "--lgtserver", type=lgt_address, default=None, metavar="SERVER:PORT",
+                    help="sample resources from a llamagputop HTTP wrapper")
     ps.set_defaults(func=cmd_sample)
 
     prpt = sub.add_parser("report", help="re-render report.md from an existing run dir")
@@ -4105,11 +4350,14 @@ def cmd_compare(args: argparse.Namespace) -> None:
         ci = _recorded_ci95(run["totals"], run["totals"], key)
         return f"avg {_fmt_ci(d.get('avg'), ci)} / p95 {d.get('p95')}"
 
-    row("TTFT (s)", [avgp95(run, "ttft_s") for _, run in runs])
-    row("TTFT-model (s)", [avgp95(run, "ttft_model_s") for _, run in runs])
+    row("TTFT (API content; CLI stdout) (s)", [avgp95(run, "ttft_s") for _, run in runs])
+    row("TTFT-model (backend event) (s)", [avgp95(run, "ttft_model_s") for _, run in runs])
+    row("pi first text delta (spawn-relative s)", [avgp95(run, "ttft_first_text_event_s") if run['config']['backend'] == 'pi' else '—' for _, run in runs])
+    row("pi text delta intervals/s (not tokens)", [avgp95(run, "content_delta_rate") if run['config']['backend'] == 'pi' else '—' for _, run in runs])
+    row("API text delta intervals/s (not tokens)", [avgp95(run, "content_delta_rate") if run['config']['backend'] == 'api' else '—' for _, run in runs])
     row("total latency (s)", [avgp95(run, "total_s") for _, run in runs])
     row("gen tok/s", [avgp95(run, "gen_tps") for _, run in runs])
-    row("decode tok/s", [avgp95(run, "decode_tps") for _, run in runs])
+    row("API content chunks/s (approximate)", [avgp95(run, "decode_tps") for _, run in runs])
 
     def src(run: dict) -> str:
         return run["totals"].get("token_source") or _token_source_label(run["tasks"])
@@ -4173,7 +4421,7 @@ def cmd_run(args: argparse.Namespace) -> None:
         temperature=args.temperature, timeout=args.timeout,
         sample_interval=args.sample_interval,
         retries=args.retries, concurrency=args.concurrency,
-        warmup=args.warmup, npu_container=args.npu_container,
+        warmup=args.warmup, npu_container=args.npu_container, lgtserver=args.lgtserver,
         dsh_api_key_env=args.dsh_api_key_env,
         codex_provider=args.codex_provider,
         pi_tools=args.pi_tools,

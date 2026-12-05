@@ -201,6 +201,32 @@ class WorkloadTests(unittest.TestCase):
         _, saved = self.compare([run, run])
         self.assertNotRegex(saved, r"\d[\d.]* ±\d")
 
+    def test_api_report_and_compare_show_interval_rate_with_legacy_missing(self):
+        old = self.make_run([L.SMOKE_TASKS[0]])
+        old['config'].update(endpoint='http://example/v1', repeat=1, max_tokens=None, temperature=None)
+        old.update(started_at='legacy', host={})
+        old['totals'].pop('content_delta_rate', None)
+        current = copy.deepcopy(old)
+        current['totals']['content_delta_rate'] = L.stats([2.0])
+        self.assertIn('| API text delta intervals/s (approximate) | — |', L.render_report_md(old))
+        self.assertIn('| API text delta intervals/s (approximate) | avg 2', L.render_report_md(current))
+        _, comparison = self.compare([old, current])
+        self.assertIn('| API text delta intervals/s (not tokens) | — | avg 2', comparison)
+
+    def test_legacy_pi_report_and_compare_do_not_invent_stream_metrics(self):
+        run = self.make_run([L.SMOKE_TASKS[0]])
+        run['config'].update(backend='pi', endpoint='http://example/v1', repeat=1,
+                             max_tokens=None, temperature=None)
+        run.update(started_at='legacy', host={})
+        for key in ('ttft_first_text_event_s', 'content_delta_rate'):
+            run['totals'].pop(key, None)
+        report = L.render_report_md(run)
+        self.assertIn('| first text delta (spawn-relative) | — |', report)
+        self.assertIn('| text stream (delta chunks/s; approximate) | — |', report)
+        _, comparison = self.compare([run, run])
+        self.assertIn('| pi first text delta (spawn-relative s) | — | — |', comparison)
+        self.assertIn('| pi text delta intervals/s (not tokens) | — | — |', comparison)
+
     def test_legacy_runs_are_unknown_not_retroactively_fingerprinted(self):
         old = self.make_run(L.SMOKE_TASKS)
         del old["workload"]
