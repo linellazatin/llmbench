@@ -178,7 +178,7 @@ assert len(ag) == 5
 assert all(t.get("backends") == L.CLI_BACKENDS for t in ag.values())
 assert "data.txt" in ag["agentic/data-sum"].get("setup", {})
 assert "tools" in {t["id"].split("/")[0] for t in L.SUITES["tools"]}
-assert all(t.get("backends") == ["api"] for t in L.SUITES["tools"])
+assert all(t.get("backends") == ["api", "pi"] for t in L.SUITES["tools"])
 
 # --- backend characterization probes (offline: no model, no network) ---------
 # build() argv/env/overlay snapshots for every CLI backend + pi parse/finalize

@@ -2,7 +2,7 @@
 
 Non-interactive benchmark harness for locally served models. Drives a model through a deterministic, offline task suite and records **quality** (pass/fail verdicts), **latency** (TTFT), **throughput** (tok/s), **token consumption**, and **resource usage** (accelerator HBM + core %, power, CPU, RAM, page cache, swap) — with both machine-readable (`run.json`) and human-readable (`report.md`) output.
 
-Single file, Python 3.10+ stdlib only, zero dependencies.
+Python 3.10+ standard library only. The pi `tools` suite also uses the bundled `tools/pi_tools.ts` extension.
 
 ## Quick start
 
@@ -42,7 +42,7 @@ Each `run` writes to `results/<timestamp>_<model>_<backend>/`:
 
 | backend | status | how |
 |---|---|---|
-| `api` | ✅ | direct streaming `/chat/completions` against an OpenAI-compatible endpoint — cleanest TTFT/tok/s/token numbers (ground truth); only backend for the `tools` suite (OpenAI `tools` parameter) |
+| `api` | ✅ | direct streaming `/chat/completions` against an OpenAI-compatible endpoint — cleanest TTFT/tok/s/token numbers (ground truth); reference backend for the `tools` suite (OpenAI `tools` parameter) |
 | `dsh` | ✅ | `dsh --profile headless --patch <overlay>`; the per-run overlay defines a **self-contained provider** (`baseURL` from `--endpoint`, key from `--dsh-api-key-env`, model) plus default-model routing — so `--endpoint` is honored and `~/.dsh/settings.yaml` is never touched. Prints the final assistant message, no usage → tokens estimated (~4 chars/token, `token_source=estimate`) |
 | `codex` | ✅ | `codex exec --json` with `-c` provider overrides pointing at the local endpoint; JSONL events, per-turn `usage` (server-side tokens) |
 | `claude` | ✅ | `claude -p --output-format stream-json --verbose` → `ANTHROPIC_BASE_URL` = endpoint minus `/v1`. **No bridge needed: vLLM ≥ 0.23 serves the Anthropic `/v1/messages` protocol natively** (verified non-streaming + streaming SSE incl. `thinking` blocks). Server-side tokens from the `result` event |
@@ -142,7 +142,7 @@ python3 llmbench.py run --backend api --max-tokens 1024 --temperature 0.2 --suit
 | invocation | `POST <endpoint>/chat/completions` — streaming, `stream_options.include_usage`, `Bearer` auth. Works against any OpenAI-compatible engine (vLLM, llama.cpp `llama-server`, Ollama `:11434/v1`, cloud) — `/models` preflight warns if the endpoint is down or the model is unlisted |
 | backend-specific flags | — (none) |
 | reasoning | both delta field conventions captured — `reasoning` and `reasoning_content` (engines differ); lands in the task `.md` Reasoning section and sets `ttft_first_reasoning_s` |
-| suites | 8 of 9 (all except CLI-only `agentic`) — 56 with `full`, 58 with `exhaustive`, 51 by default (longctx opt-in); the only backend for `tools`, reference for `longctx` |
+| suites | 8 of 9 (all except CLI-only `agentic`) — 56 with `full`, 58 with `exhaustive`, 51 by default (longctx opt-in); supports `tools` alongside pi; reference for `longctx` |
 | shared flags effective | `--max-tokens` ✓, `--temperature` ✓ when passed (the only backend for both; omitted from the request when the flag is unset), `--context-tokens` ✓ (screens over-sized tasks before sending) |
 | tokens / latency | server `usage` (final chunk); `ttft_s` = request → first content token — cleanest numbers, no harness overhead. If the engine reports no streamed usage, tokens fall back to the ~4 chars/token estimate (`token_source=estimate`, as on CLI backends) |
 
@@ -163,7 +163,7 @@ python3 llmbench.py run --backend dsh --dsh-api-key-env MY_OTHER_KEY_ENV --suite
 | per-run overlay | the patch defines a self-contained provider `llmbench` (`baseURL` = `--endpoint`, `api: openai-completions`, `apiKeyEnv`) plus default-model routing → `~/.dsh/settings.yaml` is never touched |
 | env set | `<--dsh-api-key-env>` = `--api-key` |
 | backend-specific flags | `--dsh-api-key-env <NAME>` — name of the env var dsh's per-run provider reads the key from; any non-empty string (default `MY_GATEWAY_API_KEY`) |
-| suites | 7 (all except `tools` [api-only] and `longctx` [argv size limit]) = 48 tasks |
+| suites | 7 (all except `tools` [api/pi only] and `longctx` [argv size limit]) = 48 tasks |
 | shared flags effective | `--max-tokens` ✗, `--temperature` ✗ (no knobs wired for this CLI), `--context-tokens` ✓ (selection gate only) |
 | tokens / latency | **estimated** (~4 chars/token of the prompt only, `token_source=estimate`) — dsh prints no usage; stdout-buffered (it *does* stream over the wire — SSE incl. thinking — but prints only the final message), so `ttft_model_s` = final message (TTFT ≈ total). True usage is measurable through the loopback usage-logging proxy `tools/usage_proxy.py` (+ `tools/dsh_usage_corr.py` for request→task correlation): measured 2026-10-14, run `results/20261014-160020_qwen3.8_dsh`, dsh's real cost is 778.6k total tokens / 48 tasks (~15.7k prompt/task — a ~170-token session-title call + ≥1 agent call with ~8.9k of dsh scaffolding each) |
 
@@ -209,13 +209,14 @@ python3 llmbench.py run --backend claude --suites agentic
 
 ### pi
 
-Requires the `pi` CLI on PATH.
+Requires pi on PATH for the `tools` suite. The integration was exercised against a controlled local endpoint and a live model.
 
 ```bash
 python3 llmbench.py run --backend pi --suites smoke
-python3 llmbench.py run --backend pi                        # 48 tasks; longctx opt-in, tools api-only
-python3 llmbench.py run --backend pi --suites full           # 53 admissible tasks
-python3 llmbench.py run --backend pi --suites exhaustive     # 55 admissible tasks
+python3 llmbench.py run --backend pi                        # 56 tasks; longctx opt-in
+python3 llmbench.py run --backend pi --suites tools          # 8 synthetic function-call tasks
+python3 llmbench.py run --backend pi --suites full           # 61 admissible tasks
+python3 llmbench.py run --backend pi --suites exhaustive     # 63 admissible tasks
 python3 llmbench.py run --backend pi --suites longctx        # large prompts ride pi's stdin
 python3 llmbench.py run --backend pi --tasks longctx/needle-100k
 python3 llmbench.py run --backend pi --pi-tools read,bash --suites smoke
@@ -227,9 +228,11 @@ python3 llmbench.py run --backend pi --pi-thinking off --suites smoke
 | invocation | `pi --mode json --no-session --provider llmbench --model <m> --api-key <k>` (`+ --append-system-prompt <sys>`, `--tools <list>`, `--thinking <level>` as applicable) `-- <prompt>`; prompts > 96 000 chars are piped via **stdin** instead of argv (Linux per-argument limit), system prompt travels inside that text |
 | per-run overlay | `PI_CODING_AGENT_DIR` = `<scratch>/.pi-agent` holding a self-contained `models.json` (provider `llmbench`, `api: openai-completions`, `maxTokens` included only for an explicit `--max-tokens`, `contextWindow` from `--context-tokens` or 262 144 when undeclared) → `~/.pi/agent` is never touched, no trust prompt |
 | backend-specific flags | `--pi-tools <list>` — pi's tool allowlist; entries are the built-in tool names `read,write,edit,bash,grep,find,ls` (glob patterns with `*` work; `+name`/`-name` add/remove against the default set; MCP tools stay enabled unless an entry starts with `mcp__`); default = pi's full default toolset. `--pi-thinking <level>` — `off`\|`minimal`\|`low`\|`medium`\|`high`\|`xhigh`\|`max`; on qwen-style vLLM models the level maps to `enable_thinking` (off = off, other = on); default = model default. Thinking text is captured in the task `.md` Reasoning section |
-| suites | 8 admissible (all except api-only `tools`), 53 tasks with `--suites full`, 55 with `--suites exhaustive`; 48 tasks by default (`longctx` opt-in) |
+| suites | All 9 admissible: 61 tasks with `--suites full`, 63 with `--suites exhaustive`; 56 by default (`longctx` opt-in). Context gates may reduce these counts. |
 | shared flags effective | `--max-tokens` ✓ when explicit (→ `maxTokens` in the generated `models.json`; otherwise pi's default applies), `--temperature` ✗, `--context-tokens` ✓ (selection gate, incl. pi's own scaffolding, and declared as pi's `contextWindow`) |
 | tokens / latency | server `usage` summed over the task's responses; `ttft_model_s` = first assistant event; fastest CLI observed, lowest prompt-token cost |
+
+For pi `tools` tasks, `tools/pi_tools.ts` registers only the task's inert benchmark functions, disables discovered extensions, MCP, skills and context files, and aborts after the first tool-call response. No weather, email, search, booking or stock action is performed. The verifier scores the first assistant response, including invalid calls; the no-call task scores its text. Tool selection does not provide an OS sandbox. `--pi-tools` conflicts with these tasks and causes a task error; omit it or select other suites. Other pi tasks retain normal tool selection. Pi and API requests may differ in provider normalization, sampling and metrics even with the same task definitions. Adding pi to the task allowlist changes the task fingerprints, including for API runs, so comparisons with older runs can warn.
 
 ### opencode
 
@@ -287,7 +290,7 @@ All tasks are original and deterministic (no dataset downloads, no network neede
 | `spatial` | 8 | seeded CLEVR-style 3D table scenes (count/compare/relational), grid shortest path (length + move string), map directions, rotation, cube counting | math / answer / move-string simulation on the grid |
 | `ifeval` | 8 | programmatically checkable constraints (exact sentence/word counts, keyword include/exclude, JSON-only shape, line prefixes, casing, punctuation bans, first line) | constraint checkers (all must pass) |
 | `coding` | 8 | original unit-tested problems (anagram, roman, intervals, moving avg, parens, flatten, caesar, top-k) | solution read from `scratch/solution.py` if the agent wrote one, else extracted from the first ` ```python ` block; unittest suite run (60 s timeout) |
-| `tools` | 8 | OpenAI-style tool calls: correct function, argument subsets, arithmetic expressions safe-eval'd, multi-call, and a "don't over-call" task | tool-call matcher (api backend only) |
+| `tools` | 8 | OpenAI-style tool calls: correct function, argument subsets, arithmetic expressions safe-eval'd, multi-call, and a "don't over-call" task | tool-call matcher (api and pi) |
 | `agentic` | 5 | CLI-only: create a file with exact content, sum a data file, shell-compute, script-and-run word count, fix a failing unit test in a provided repo | file-content / `ANSWER:` math / post-task command re-run (dsh, codex, claude, pi) |
 | `mullang` | 8 | prompts in zh / ja / ko / ar / ru / de / es / hi — word problems, a grid path (ru), a 2-sentence constraint (de), a knights-&-knaves (es), exact word count in Devanagari (hi, `script` check) | existing verifiers (math / gridpath / constraints / answer) + script check |
 | `longctx` | 7 | opt-in: five retrieval tasks plus numeric synthesis (`sum-32k`) and two-hop lookup (`hops-32k`) with decoys. The existing `needle-8k`, `multi-32k`, and resized `needle-100k` prompts are unchanged by this expansion. `needle-100k-early`, `needle-100k`, and `needle-100k-late` place needles at ~10/50/90% line depth with seeds 304/303/305; this is coverage variation, not an isolated depth experiment. Prompt estimates: ~8.7k / ~34.5k / ~103.2k tokens. All tiers fit the conservative gate for a 128,000/131,072-token window plus pi scaffolding and an explicit 16,384-token output reservation; the heaviest needs ~122.8k estimated tokens. Actual counts depend on the tokenizer; unset output budgets guarantee no headroom | `ANSWER:` exact/ordered or numeric (api + pi; large pi prompts use stdin) |
