@@ -36,7 +36,6 @@ Each `run` writes to `results/<timestamp>_<model>_<backend>/`:
 | `report.md` | human-readable report (scorecard, latency/throughput, per-chip resources, per-task table) |
 | `tasks/<id>.md` | per-task prompt, reasoning, response, verdict |
 | `tasks/<id>.samples.jsonl` | raw per-interval resource samples |
-| `sample.csv` | per-interval resource time series (accelerator + system columns; one row per interval, all tasks) |
 
 ## Backends
 
@@ -258,26 +257,30 @@ After any run: artifacts land in the run dir (see the table in Quick start), `re
 
 ## Metrics (see `metrics_legend` in run.json)
 
-- `ttft_s` — `api`: request sent → first **content** token. `cli`: spawn → first stdout byte (includes CLI startup)
+- `ttft_s` — `api`: request sent → first nonempty **content delta**. `cli`: spawn → first stdout byte (includes CLI startup)
 - `ttft_model_s` — request/spawn → first **model-originated** output (`api`: earliest reasoning or content token; codex: first item event; claude/pi: first assistant event; opencode: first `text` event; dsh: buffered final message). CLI timings include startup, and differing event granularity limits direct model-latency comparisons
-- `ttft_first_reasoning_s` — `api`: request sent → first **reasoning** token (both `reasoning` and `reasoning_content` delta fields count; reasoning models stream thinking before content). CLI backends: degenerate (= `ttft_s`)
+- `ttft_first_reasoning_s` — `api`: request → first reasoning delta (`reasoning` or `reasoning_content`); `pi`: spawn → first nonempty thinking delta, including CLI startup. Other CLI backends leave it unavailable. No thinking event means null, not zero.
+- `ttft_first_text_event_s` — API request → first nonempty content delta (the same observation as API `ttft_s`); pi spawn → first nonempty text delta, including startup. Their timing origins differ.
+- `content_delta_rate` — API or pi text delta intervals divided by their summed elapsed time, in chunks/s, not tokens/s. It excludes gaps across thinking and tool calls; pi also excludes message and block boundaries. Windows under 250 ms and single-event streams are unavailable. Pi tools tasks use the first assistant response only. API and pi event granularity can differ, so their rates are not directly comparable.
 - `gen_tps` — completion tokens / (end − `ttft_model_s`). For `api`, `ttft_model_s` is the earliest reasoning or content token, so the rate includes both reasoning tokens and their generation time; on CLI backends it also spans tool round-trips; suppressed when the window < 1 s (buffered CLIs)
-- `decode_tps` — content chunks / (end − ttft) → content-only rate, `api` only (suppressed for windows < 250 ms)
+- `decode_tps` — legacy field: API content chunks / (end − first content), in chunks/s, not guaranteed tokens/s (suppressed for windows < 250 ms). Its name is retained for compatibility.
 - `overall_tps` — completion tokens / total latency (incl. TTFT)
-- tokens — from server `usage` when the backend reports it (`token_source=server`: codex/claude/pi/opencode — cumulative over the task's internal API calls **including the harness system prompt**; api — the stream's usage chunk). Otherwise ~4 chars/token of the task prompt only (`token_source=estimate`, e.g. `dsh`, and `api` against engines with no streamed usage). `completion_tokens` **includes reasoning tokens**
+- tokens — from server `usage` when the backend reports it (`token_source=server`: codex/claude/pi/opencode — cumulative over the task's internal API calls **including the harness system prompt**; api — the stream's usage chunk). Otherwise prompt and final response are estimated at ~4 chars/token (`token_source=estimate`, e.g. `dsh`, and `api` against engines with no streamed usage). Pi's all-zero normalized usage is treated as unavailable; if any assistant turn lacks usable usage, the task total is estimated rather than presented as a complete server total. `completion_tokens` **includes reasoning tokens**
 - **`passed` vs `content_ok`** — two readings of every scored task. `passed` is the strict contract verdict (the answer line must *be* the value). `content_ok` answers a different question: was the value delivered at all, ignoring markdown, quotes, a unit or a prose lead-in — `ANSWER: **408**`, `ANSWER: 408 items`, `ANSWER: A is the knight` all deliver. Only answer-shaped verifiers (`exact`, `answer`, `math`, `gridpath`, a tool task's `answer`) split the two; constraint, unittest, file and post-run verdicts mirror `passed` because their form *is* the content. Aggregates: `totals.n_content` and `suites.<s>.content/content_rate`; the console summary and `report.md` show `content` only where it exceeds the strict pass count (the `report.md` scorecard always shows the column, so older runs render `—`), `compare` gets a `value delivered` row, and a task `.md` says `(value delivered, answer line not exact)`. The split itself does not relax strict scoring; subsequent verifier corrections can change comparability, so check workload fingerprints and warnings. `content_ok` is a formatting signal, never a correctness claim — `ANSWER: A is the knave` reads as delivered
 
 The `api` backend is the reference for pure server metrics; CLI numbers include harness overhead. **Run backends sequentially when they share one endpoint** (e.g. this host's single vLLM) — parallel runs contend on the NPU and corrupt each other's latency/throughput.
 
 ## Resource sampling
 
-A background thread samples at `--sample-interval` (default 2 s) during each task:
+By default a background thread samples the local Linux host at `--sample-interval` (default 2 s) during each task. On non-Linux clients these local metrics may be unavailable:
 
 - **Accelerator** (auto-detected, in order): `nvidia-smi` → `rocm-smi` → `docker exec <container> npu-smi info` (this host: container `qwen3.8`; override with `--npu-container` or `LLMBENCH_NPU_CONTAINER`). Slow on NPU (~1.7 s/call), so NPU readings run in their own loop and the latest reading is attached to each fast /proc sample.
 - **System**: CPU %, RAM used/total, page cache (Cached+SReclaimable), swap.
 - **Process tree** (CLI backends): CPU % and RSS of the CLI process and all its descendants — attached via `set_root(pid)` right after spawn, so the sample window covers the whole agent run.
 
-Per-chip aggregates (avg/min/peak/p50/p95) land in each task's `resources` block. The report's Resources section merges all tasks using sample-weighted means and actual minima/peaks; it does not merge percentiles. Re-rendering older runs uses task-level sample counts where per-metric counts are unavailable.
+To sample a separate model host, run a [llamagputop HTTP wrapper](https://github.com/XscannedX/llamagputop/pull/1) on that host and select it explicitly with `llmbench run --lgtserver 192.168.1.106:4321 ...` or `llmbench sample -lgts 192.168.1.106:4321`. This is independent of `--endpoint`; the operator must verify the wrapper is on the intended host. Remote selection overrides local container settings and never falls back locally. Failures are nonfatal and reported; stale or duplicate snapshots are discarded. Snapshots are host-wide, may be shared by concurrent tasks, and are not per-request utilization. CPU, RAM, swap and each GPU's utilization, memory and available power are sampled; power may cover only some meters. MiB values are converted to GiB for resource summaries. Remote process-tree and Linux page-cache metrics remain unavailable; wrapper `cached` is reported separately as file cache without reclaimable memory.
+
+Per-chip aggregates (avg/min/peak/p50/p95) land in each task's `resources` block. Run-wide remote summaries deduplicate snapshots across tasks; local summaries merge tasks using sample-weighted means and actual minima/peaks. Neither merges task percentiles. Re-rendering older runs uses task-level sample counts where per-metric counts are unavailable.
 
 ## Suites
 

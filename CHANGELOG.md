@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.2
+
+### Added
+
+- Capture pi thinking and text event timings and an explicitly approximate text-delta rate without treating events as tokens. API runs also record the corresponding request-relative content timing and interval-based rate.
+- Add opt-in `--lgtserver` / `-lgts` remote host resource sampling for `run` and `sample`.
+
+### Changed
+
+- Clarify CLI timing origins and preserve unavailable metrics as null.
+- Include pi cache-read and cache-write input tokens in prompt totals; estimate task usage when any assistant turn lacks usable usage.
+
 ## 0.4.1
 
 ### Changed
