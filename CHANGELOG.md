@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.0
+
+### Added
+
+- Added pi backend support for the `tools` suite using task-specific extension tools and scoring.
+  - Validated against controlled local endpoint and a live model.
+  - `tools` task fingerprints change because their backend allowlist now includes pi.
+
 ## 0.3.1
 
 ### Added

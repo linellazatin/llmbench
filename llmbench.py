@@ -13,7 +13,7 @@ Outputs per run, under results/<run-id>/:
   tasks/<id>.md     per-task prompt/response/verdict
   tasks/<id>.samples.jsonl  per-task resource samples
 
-Single-file tool, Python 3.10+ stdlib only.
+Python 3.10+ stdlib; pi tool benchmarks also use the bundled extension.
 """
 
 from __future__ import annotations
@@ -44,7 +44,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
-VERSION = "0.3.1"
+VERSION = "0.4.0"
 SCHEMA = 1
 SCORING_REVISION = 1  # bump when shared verifier semantics change
 _CI95_METHOD = "repeat-means-student-t"
@@ -1514,6 +1514,7 @@ class CliBackend:
         cfg = self.cfg
         cmd, env = self.build(t, scratch)
         outcome = TaskOutcome()
+        outcome._pi_tools_mode = self.name == "pi" and bool(t.get("tools"))
         outcome._est_prompt = self.full_prompt(t)  # per-outcome; self._prompt races under --concurrency > 1
         stdin_text = self.stdin_for(t)
         proc = subprocess.Popen(
@@ -1619,6 +1620,8 @@ class CliBackend:
             outcome.total_s = time.monotonic() - t0
             if outcome.ttft_model_s is not None:  # parse_line stored a monotonic clock value
                 outcome.ttft_model_s = round(outcome.ttft_model_s - t0, 3)
+            if outcome._pi_tools_mode:
+                outcome._pi_tools_ready = os.path.isfile(os.path.join(scratch, "llmbench-tools-ready"))
             self.finalize(outcome)
             self.after_run(scratch)
             return outcome
@@ -1969,7 +1972,25 @@ class PiBackend(CliBackend):
                "--provider", "llmbench", "--model", cfg.model,
                "--api-key", cfg.api_key]
         via_stdin = self.stdin_for(t) is not None
-        if t.get("system") and not via_stdin:
+        suite_tools = t.get("tools")
+        if suite_tools:
+            if cfg.pi_tools:
+                raise ValueError("--pi-tools cannot be used with tools suite tasks")
+            ready_file = os.path.join(scratch, "llmbench-tools-ready")
+            if os.path.exists(ready_file):
+                os.remove(ready_file)
+            with open(os.path.join(agent_dir, "settings.json"), "w") as f:
+                json.dump({"retry": {"enabled": False}, "compaction": {"enabled": False}}, f)
+            tools_file = os.path.join(scratch, "llmbench-tools.json")
+            with open(tools_file, "w") as f:
+                json.dump(suite_tools, f)
+            extension = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                     "tools", "pi_tools.ts")
+            cmd += ["--no-extensions", "--no-mcp", "--no-skills",
+                    "--no-context-files", "--no-prompt-templates",
+                    "--extension", extension, "--tools",
+                    ",".join(d["function"]["name"] for d in suite_tools)]
+        elif t.get("system") and not via_stdin:
             cmd += ["--append-system-prompt", t["system"]]
         if cfg.pi_tools:
             cmd += ["--tools", cfg.pi_tools]
@@ -1979,6 +2000,10 @@ class PiBackend(CliBackend):
             cmd += ["--", t["prompt"]]
         env = dict(os.environ)
         env["PI_CODING_AGENT_DIR"] = agent_dir
+        if suite_tools:
+            env["LLMBENCH_PI_TOOLS_FILE"] = os.path.abspath(tools_file)
+            env["LLMBENCH_PI_READY_FILE"] = os.path.abspath(ready_file)
+            env["LLMBENCH_PI_SYSTEM"] = t.get("system", "")
         return cmd, env
 
     def stdin_for(self, t: dict) -> "str | None":
@@ -2010,6 +2035,13 @@ class PiBackend(CliBackend):
             if u.get("input") or u.get("output") or u.get("totalTokens"):
                 outcome._pi_pending_usage = u
             nested = ev.get("assistantMessageEvent") or {}
+            if (getattr(outcome, "_pi_tools_mode", False)
+                    and not getattr(outcome, "_pi_first_response", False)
+                    and nested.get("type") == "toolcall_delta"):
+                raw = getattr(outcome, "_pi_raw_args", {})
+                index = nested.get("contentIndex")
+                raw[index] = raw.get(index, "") + nested.get("delta", "")
+                outcome._pi_raw_args = raw
             if nested.get("type") == "thinking_delta":
                 # fallback accumulator; the message_end thinking block (when
                 # present) is authoritative and preferred
@@ -2017,6 +2049,36 @@ class PiBackend(CliBackend):
         elif et == "message_end":
             m = ev.get("message") or {}
             if m.get("role") != "assistant":
+                return
+            if getattr(outcome, "_pi_tools_mode", False):
+                if getattr(outcome, "_pi_first_response", False):
+                    return
+                outcome._pi_first_response = True
+                if m.get("stopReason") in ("error", "aborted"):
+                    outcome.error = m.get("errorMessage") or "pi model response failed"
+                    return
+                outcome.finish_reason = m.get("stopReason")
+                for index, block in enumerate(m.get("content") or []):
+                    if block.get("type") == "text":
+                        outcome.text += block.get("text", "")
+                    elif block.get("type") == "thinking":
+                        outcome.reasoning += block.get("thinking") or block.get("text") or ""
+                    elif block.get("type") == "toolCall":
+                        args = block.get("arguments", {})
+                        raw = getattr(outcome, "_pi_raw_args", {}).get(index)
+                        if raw is not None:
+                            try:
+                                args = json.loads(raw) if raw.strip() else {}
+                            except json.JSONDecodeError:
+                                args = {"_raw": raw}
+                        elif block.get("argumentsError"):
+                            args = {"_raw": block["argumentsError"]}
+                        outcome.tool_calls.append({"id": block.get("id"),
+                                                   "name": block.get("name"), "args": args})
+                u = m.get("usage") or getattr(outcome, "_pi_pending_usage", None)
+                if u:
+                    outcome.prompt_tokens = u.get("input")
+                    outcome.completion_tokens = u.get("output")
                 return
             # per-response cumulative usage: prefer the authoritative
             # message_end.message.usage, else the last message_update.usage
@@ -2057,7 +2119,10 @@ class PiBackend(CliBackend):
     def finalize(self, outcome: TaskOutcome) -> None:
         outcome.text = outcome.text.strip()
         super().finalize(outcome)
-        if not outcome.text and not outcome.error:
+        if (getattr(outcome, "_pi_tools_mode", False)
+                and not getattr(outcome, "_pi_tools_ready", False) and not outcome.error):
+            outcome.error = "pi benchmark extension or tool selection not ready"
+        if not outcome.text and not outcome.tool_calls and not outcome.error:
             outcome.error = "no assistant message received"
 
 
@@ -3050,9 +3115,9 @@ SUITES: dict[str, list[dict]] = {
     "mullang": MULLANG_TASKS,
     "longctx": LONGCTX_TASKS,
 }
-# the tools suite (OpenAI `tools` parameter) only makes sense on the api backend
+# Synthetic function-call tasks are supported by api and the pi tool adapter.
 for _t in TOOLS_TASKS:
-    _t.setdefault("backends", ["api"])
+    _t.setdefault("backends", ["api", "pi"])
 # longctx: prompts beyond the CLI per-argument limit ride pi's stdin
 # (PiBackend.stdin_for); other CLI backends stay argv-bound
 for _t in LONGCTX_TASKS:
