@@ -306,6 +306,45 @@ class RepeatStatisticsTests(unittest.TestCase):
         self.assertNotIn("±", L.render_report_md(run))
 
 
+class RunElapsedTests(unittest.TestCase):
+    """The suite wall clock reaches report.md, not just the console summary."""
+
+    def run_dict(self, **overrides):
+        rows = [result("smoke/pong", 0, 1), result("smoke/pong", 1, 3)]
+        run = {"config": {"backend": "api", "model": "m", "endpoint": "fake",
+                          "repeat": 2, "temperature": None, "max_tokens": None},
+               "totals": L.compute_totals(rows), "tasks": rows, "host": {},
+               "started_at": "2026-12-06T04:29:55.255Z"}
+        run.update(overrides)
+        return run
+
+    def test_recorded_elapsed_is_rendered_in_report_and_console(self):
+        run = self.run_dict(elapsed_s=1813.5,
+                            finished_at="2026-12-06T05:00:08.778Z")
+        report = L.render_report_md(run)
+        self.assertIn("- started: 2026-12-06T04:29:55.255Z"
+                      "  ·  finished: 2026-12-06T05:00:08.778Z\n"
+                      "- elapsed: 30m 13s", report)
+        lines = []
+        L.console_summary(run, lines.append)
+        self.assertIn("elapsed: 30m 13s", "\n".join(lines))
+
+    def test_legacy_runs_derive_elapsed_from_timestamps(self):
+        run = self.run_dict(finished_at="2026-12-06T04:30:55.255Z")
+        self.assertIn("elapsed: 1m 00s", L.render_report_md(run))
+
+    def test_unusable_stamps_yield_no_elapsed_label(self):
+        for run in (self.run_dict(started_at="legacy"),
+                    self.run_dict(started_at="legacy",
+                                  finished_at="2026-12-06T05:00:08.778Z"),
+                    self.run_dict(elapsed_s=None, finished_at=None)):
+            report = L.render_report_md(run)
+            self.assertNotIn("elapsed:", report)
+            lines = []
+            L.console_summary(run, lines.append)
+            self.assertNotIn("elapsed:", "\n".join(lines))
+
+
 class LongContextCoverageTests(unittest.TestCase):
     def test_existing_prompts_are_byte_for_byte_unchanged(self):
         digests = {

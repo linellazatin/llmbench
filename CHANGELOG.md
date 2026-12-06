@@ -4,6 +4,7 @@
 
 ### Added
 
+- Print the suite wall clock as its own row under the start/finish stamps in `report.md`, matching the console summary; runs recorded without `elapsed_s` derive it from those stamps when re-rendered.
 - Capture pi thinking and text event timings and an explicitly approximate text-delta rate without treating events as tokens. API runs also record the corresponding request-relative content timing and interval-based rate.
 - Add opt-in `--lgtserver` / `-lgts` remote host resource sampling for `run` and `sample`.
 

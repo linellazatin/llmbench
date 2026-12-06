@@ -32,8 +32,8 @@ Each `run` writes to `results/<timestamp>_<model>_<backend>/`:
 
 | file | what |
 |---|---|
-| `run.json` | machine-readable results (schema v1): config, effective-workload/task fingerprints, host, per-task metrics, verdicts, resource aggregates, `metrics_legend` |
-| `report.md` | human-readable report (scorecard, latency/throughput, per-chip resources, per-task table) |
+| `run.json` | machine-readable results (schema v1): config, effective-workload/task fingerprints, host, per-task metrics, verdicts, resource aggregates, `metrics_legend`, run-level `elapsed_s` |
+| `report.md` | human-readable report (suite wall clock, scorecard, latency/throughput, per-chip resources, per-task table) |
 | `tasks/<id>.md` | per-task prompt, reasoning, response, verdict |
 | `tasks/<id>.samples.jsonl` | raw per-interval resource samples |
 
@@ -265,6 +265,7 @@ After any run: artifacts land in the run dir (see the table in Quick start), `re
 - `gen_tps` — completion tokens / (end − `ttft_model_s`). For `api`, `ttft_model_s` is the earliest reasoning or content token, so the rate includes both reasoning tokens and their generation time; on CLI backends it also spans tool round-trips; suppressed when the window < 1 s (buffered CLIs)
 - `decode_tps` — legacy field: API content chunks / (end − first content), in chunks/s, not guaranteed tokens/s (suppressed for windows < 250 ms). Its name is retained for compatibility.
 - `overall_tps` — completion tokens / total latency (incl. TTFT)
+- `elapsed_s` — run-level suite wall clock, timed monotonically from entering the run (endpoint preflight and task selection included) to the last task completing; `started_at`/`finished_at` bracket only warmup plus the tasks, so the two can differ by the setup time. On its own `report.md` row below the stamps, and in the console summary, as `elapsed: 30m 13s`; a `run.json` without the field falls back to the stamp gap when re-rendered.
 - tokens — from server `usage` when the backend reports it (`token_source=server`: codex/claude/pi/opencode — cumulative over the task's internal API calls **including the harness system prompt**; api — the stream's usage chunk). Otherwise prompt and final response are estimated at ~4 chars/token (`token_source=estimate`, e.g. `dsh`, and `api` against engines with no streamed usage). Pi's all-zero normalized usage is treated as unavailable; if any assistant turn lacks usable usage, the task total is estimated rather than presented as a complete server total. `completion_tokens` **includes reasoning tokens**
 - **`passed` vs `content_ok`** — two readings of every scored task. `passed` is the strict contract verdict (the answer line must *be* the value). `content_ok` answers a different question: was the value delivered at all, ignoring markdown, quotes, a unit or a prose lead-in — `ANSWER: **408**`, `ANSWER: 408 items`, `ANSWER: A is the knight` all deliver. Only answer-shaped verifiers (`exact`, `answer`, `math`, `gridpath`, a tool task's `answer`) split the two; constraint, unittest, file and post-run verdicts mirror `passed` because their form *is* the content. Aggregates: `totals.n_content` and `suites.<s>.content/content_rate`; the console summary and `report.md` show `content` only where it exceeds the strict pass count (the `report.md` scorecard always shows the column, so older runs render `—`), `compare` gets a `value delivered` row, and a task `.md` says `(value delivered, answer line not exact)`. The split itself does not relax strict scoring; subsequent verifier corrections can change comparability, so check workload fingerprints and warnings. `content_ok` is a formatting signal, never a correctness claim — `ANSWER: A is the knave` reads as delivered
 

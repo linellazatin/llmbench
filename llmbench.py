@@ -3973,8 +3973,11 @@ def _temp_label(v) -> str:
 def render_report_md(run: dict) -> str:
     cfg, tot = run["config"], run["totals"]
     L: list[str] = []
+    elapsed = _run_elapsed_s(run)
     L.append(f"# llmbench report — {cfg['model']} via {cfg['backend']}\n")
     L.append(f"- started: {run['started_at']}  ·  finished: {run.get('finished_at')}")
+    if elapsed is not None:
+        L.append(f"- elapsed: {_fmt_elapsed(elapsed)}")
     L.append(f"- endpoint: `{cfg['endpoint']}`  ·  repeat: {cfg['repeat']}  "
              f"·  max_tokens: {cfg['max_tokens']}  ·  "
              f"temperature: {_temp_label(cfg['temperature'])}")
@@ -4091,6 +4094,24 @@ def _fmt_ci(avg: Any, ci: Any) -> str:
     return f"{avg if avg is not None else '—'} ±{ci}"
 
 
+def _run_elapsed_s(run: dict) -> Optional[float]:
+    """Suite wall-clock seconds for the whole run: the monotonic measurement
+    recorded at run end, else the gap between the ISO stamps (legacy runs and
+    re-rendered `run.json` files). None when neither is usable."""
+    elapsed = run.get("elapsed_s")
+    if elapsed is not None:
+        return float(elapsed)
+    started, finished = run.get("started_at"), run.get("finished_at")
+    if not started or not finished:
+        return None
+    try:
+        a = datetime.fromisoformat(started.replace("Z", "+00:00"))
+        b = datetime.fromisoformat(finished.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return max(0.0, (b - a).total_seconds())
+
+
 def _fmt_elapsed(seconds: float) -> str:
     total = max(0, int(seconds))
     hours, rem = divmod(total, 3600)
@@ -4104,11 +4125,7 @@ def _fmt_elapsed(seconds: float) -> str:
 
 def console_summary(run: dict, log: Callable[[str], None] = print) -> None:
     tot = run["totals"]
-    elapsed = run.get("elapsed_s")
-    if elapsed is None and run.get("started_at") and run.get("finished_at"):
-        started = datetime.fromisoformat(run["started_at"].replace("Z", "+00:00"))
-        finished = datetime.fromisoformat(run["finished_at"].replace("Z", "+00:00"))
-        elapsed = max(0.0, (finished - started).total_seconds())
+    elapsed = _run_elapsed_s(run)
     log("\n[llmbench] === summary ===")
     pass_label = _ansi(f"pass: {tot['n_pass']}", "green")
     fail_label = _ansi(f"fail: {tot['n_fail']}", "red")
