@@ -2,7 +2,7 @@
 
 Non-interactive benchmark harness for locally served models. Drives a model through a deterministic, offline task suite and records **quality** (pass/fail verdicts), **latency** (TTFT), **throughput** (tok/s), **token consumption**, and **resource usage** (accelerator HBM + core %, power, CPU, RAM, page cache, swap) — with both machine-readable (`run.json`) and human-readable (`report.md`) output.
 
-Python 3.10+ standard library only. The pi `tools` suite also uses the bundled `tools/pi_tools.ts` extension.
+The Python harness uses only the standard library (Python 3.10+). Keep the bundled `tools/workflow/` directory alongside `llmbench.py` and `tools/pi_tools.ts` for the pi `tools` suite. The JavaScript workflow patch task also requires Node.js on PATH.
 
 ## Quick start
 
@@ -12,7 +12,7 @@ Python 3.10+ standard library only. The pi `tools` suite also uses the bundled `
 # works (vLLM, llama.cpp llama-server, Ollama /v1, cloud); the preflight
 # line tells you before the first task whether the endpoint is up and the
 # model is listed
-python3 llmbench.py run --backend api --endpoint http://127.0.0.1:8000/v1 --model qwen3.8
+python3 llmbench.py run --backend api --endpoint http://127.0.0.1:8000/v1 --model qwen3.8 --suites smoke
 
 # run suites through the agentic CLI backends instead
 # (same endpoint/model, from flags or the LLMBENCH_* env vars)
@@ -58,7 +58,7 @@ Claude-specific plumbing (non-interactive agentic as root):
 
 Every backend shares the same `run` command surface. What differs per backend: (a) the CLI invocation and environment the harness assembles, (b) which suites are admissible, (c) the backend-specific flags, and (d) which shared flags actually take effect on the wire. The shared table below lists every flag with its full value space once; each backend table then covers its specifics and the differences.
 
-Current task inventory (63 tasks total): `smoke` 3 · `reasoning` 8 · `spatial` 8 · `ifeval` 8 · `coding` 8 · `tools` 8 · `agentic` 5 · `mullang` 8 · `longctx` 7 (opt-in). `list` prints them with verifiers, per-task backend gates, and — for the heavy tiers — the context window they need.
+Current task inventory (71 tasks total): `smoke` 3 · `reasoning` 8 · `spatial` 8 · `ifeval` 8 · `coding` 8 · `tools` 8 · `agentic` 5 · `mullang` 8 · `longctx` 7 (opt-in) · `workflow_decision` 6 · `workflow_patch` 2. `list` prints them with verifiers, per-task backend gates, and — for the heavy tiers — the context window they need.
 
 ### Shared `run` flags (all backends)
 
@@ -127,9 +127,9 @@ No CLI binary needed; streams `/chat/completions` directly.
 
 ```bash
 python3 llmbench.py run --backend api --suites smoke      # 3 tasks — sanity
-python3 llmbench.py run --backend api                    # 51 tasks (longctx opt-in; agentic is CLI-only)
-python3 llmbench.py run --backend api --suites full      # 56 admissible tasks, including 5 longctx tasks
-python3 llmbench.py run --backend api --suites exhaustive # 58 admissible tasks, including all 7 longctx tasks
+python3 llmbench.py run --backend api                    # 57 tasks (longctx opt-in; agentic and workflow_patch unavailable)
+python3 llmbench.py run --backend api --suites full      # 62 admissible tasks, including 5 longctx tasks
+python3 llmbench.py run --backend api --suites exhaustive # 64 admissible tasks, including all 7 longctx tasks
 python3 llmbench.py run --backend api --suites longctx   # 7 retrieval/aggregation/multi-hop tasks
 python3 llmbench.py run --backend api --suites longctx --context-tokens 131072  # gate to the served window
 python3 llmbench.py run --backend api --tasks reasoning/knights-knaves,coding/caesar
@@ -141,7 +141,7 @@ python3 llmbench.py run --backend api --max-tokens 1024 --temperature 0.2 --suit
 | invocation | `POST <endpoint>/chat/completions` — streaming, `stream_options.include_usage`, `Bearer` auth. Works against any OpenAI-compatible engine (vLLM, llama.cpp `llama-server`, Ollama `:11434/v1`, cloud) — `/models` preflight warns if the endpoint is down or the model is unlisted |
 | backend-specific flags | — (none) |
 | reasoning | both delta field conventions captured — `reasoning` and `reasoning_content` (engines differ); lands in the task `.md` Reasoning section and sets `ttft_first_reasoning_s` |
-| suites | 8 of 9 (all except CLI-only `agentic`) — 56 with `full`, 58 with `exhaustive`, 51 by default (longctx opt-in); supports `tools` alongside pi; reference for `longctx` |
+| suites | 9 of 11 (all except `agentic` and `workflow_patch`): 62 with `full`, 64 with `exhaustive`, 57 by default (`longctx` opt-in) |
 | shared flags effective | `--max-tokens` ✓, `--temperature` ✓ when passed (the only backend for both; omitted from the request when the flag is unset), `--context-tokens` ✓ (screens over-sized tasks before sending) |
 | tokens / latency | server `usage` (final chunk); `ttft_s` = request → first content token — cleanest numbers, no harness overhead. If the engine reports no streamed usage, tokens fall back to the ~4 chars/token estimate (`token_source=estimate`, as on CLI backends) |
 
@@ -151,7 +151,7 @@ Requires the `dsh` CLI on PATH.
 
 ```bash
 python3 llmbench.py run --backend dsh --suites smoke
-python3 llmbench.py run --backend dsh                       # 48 tasks; tools+longctx auto-skipped (logged)
+python3 llmbench.py run --backend dsh                       # 48 tasks; backend gates apply
 python3 llmbench.py run --backend dsh --suites agentic
 python3 llmbench.py run --backend dsh --dsh-api-key-env MY_OTHER_KEY_ENV --suites smoke
 ```
@@ -162,7 +162,7 @@ python3 llmbench.py run --backend dsh --dsh-api-key-env MY_OTHER_KEY_ENV --suite
 | per-run overlay | the patch defines a self-contained provider `llmbench` (`baseURL` = `--endpoint`, `api: openai-completions`, `apiKeyEnv`) plus default-model routing → `~/.dsh/settings.yaml` is never touched |
 | env set | `<--dsh-api-key-env>` = `--api-key` |
 | backend-specific flags | `--dsh-api-key-env <NAME>` — name of the env var dsh's per-run provider reads the key from; any non-empty string (default `MY_GATEWAY_API_KEY`) |
-| suites | 7 (all except `tools` [api/pi only] and `longctx` [argv size limit]) = 48 tasks |
+| suites | 7 of 11 (excludes `tools`, `longctx`, `workflow_decision`, and `workflow_patch`) = 48 tasks |
 | shared flags effective | `--max-tokens` ✗, `--temperature` ✗ (no knobs wired for this CLI), `--context-tokens` ✓ (selection gate only) |
 | tokens / latency | **estimated** (~4 chars/token of the prompt only, `token_source=estimate`) — dsh prints no usage; stdout-buffered (it *does* stream over the wire — SSE incl. thinking — but prints only the final message), so `ttft_model_s` = final message (TTFT ≈ total). True usage is measurable through the loopback usage-logging proxy `tools/usage_proxy.py` (+ `tools/dsh_usage_corr.py` for request→task correlation): measured 2026-10-14, run `results/20261014-160020_qwen3.8_dsh`, dsh's real cost is 778.6k total tokens / 48 tasks (~15.7k prompt/task — a ~170-token session-title call + ≥1 agent call with ~8.9k of dsh scaffolding each) |
 
@@ -172,7 +172,7 @@ Requires the `codex` CLI on PATH.
 
 ```bash
 python3 llmbench.py run --backend codex --suites smoke
-python3 llmbench.py run --backend codex                     # 48 tasks; tools+longctx auto-skipped
+python3 llmbench.py run --backend codex                     # 48 tasks; backend gates apply
 python3 llmbench.py run --backend codex --suites agentic    # file ops, shell, fixing a failing unit test
 python3 llmbench.py run --backend codex --codex-provider vllm
 ```
@@ -192,7 +192,7 @@ Requires the `claude` CLI on PATH.
 
 ```bash
 python3 llmbench.py run --backend claude --suites smoke
-python3 llmbench.py run --backend claude                   # 48 tasks; tools+longctx auto-skipped
+python3 llmbench.py run --backend claude                   # 48 tasks; backend gates apply
 python3 llmbench.py run --backend claude --suites agentic
 ```
 
@@ -212,10 +212,10 @@ Requires pi on PATH for the `tools` suite. The integration was exercised against
 
 ```bash
 python3 llmbench.py run --backend pi --suites smoke
-python3 llmbench.py run --backend pi                        # 56 tasks; longctx opt-in
+python3 llmbench.py run --backend pi                        # 64 tasks; longctx opt-in
 python3 llmbench.py run --backend pi --suites tools          # 8 synthetic function-call tasks
-python3 llmbench.py run --backend pi --suites full           # 61 admissible tasks
-python3 llmbench.py run --backend pi --suites exhaustive     # 63 admissible tasks
+python3 llmbench.py run --backend pi --suites full           # 69 admissible tasks
+python3 llmbench.py run --backend pi --suites exhaustive     # 71 admissible tasks
 python3 llmbench.py run --backend pi --suites longctx        # large prompts ride pi's stdin
 python3 llmbench.py run --backend pi --tasks longctx/needle-100k
 python3 llmbench.py run --backend pi --pi-tools read,bash --suites smoke
@@ -227,7 +227,7 @@ python3 llmbench.py run --backend pi --pi-thinking off --suites smoke
 | invocation | `pi --mode json --no-session --provider llmbench --model <m> --api-key <k>` (`+ --append-system-prompt <sys>`, `--tools <list>`, `--thinking <level>` as applicable) `-- <prompt>`; prompts > 96 000 chars are piped via **stdin** instead of argv (Linux per-argument limit), system prompt travels inside that text |
 | per-run overlay | `PI_CODING_AGENT_DIR` = `<scratch>/.pi-agent` holding a self-contained `models.json` (provider `llmbench`, `api: openai-completions`, `maxTokens` included only for an explicit `--max-tokens`, `contextWindow` from `--context-tokens` or 262 144 when undeclared) → `~/.pi/agent` is never touched, no trust prompt |
 | backend-specific flags | `--pi-tools <list>` — pi's tool allowlist; entries are the built-in tool names `read,write,edit,bash,grep,find,ls` (glob patterns with `*` work; `+name`/`-name` add/remove against the default set; MCP tools stay enabled unless an entry starts with `mcp__`); default = pi's full default toolset. `--pi-thinking <level>` — `off`\|`minimal`\|`low`\|`medium`\|`high`\|`xhigh`\|`max`; on qwen-style vLLM models the level maps to `enable_thinking` (off = off, other = on); default = model default. Thinking text is captured in the task `.md` Reasoning section |
-| suites | All 9 admissible: 61 tasks with `--suites full`, 63 with `--suites exhaustive`; 56 by default (`longctx` opt-in). Context gates may reduce these counts. |
+| suites | All 11 admissible: 69 tasks with `--suites full`, 71 with `--suites exhaustive`; 64 by default (`longctx` opt-in). Context gates may reduce these counts. The JavaScript patch task requires Node.js. |
 | shared flags effective | `--max-tokens` ✓ when explicit (→ `maxTokens` in the generated `models.json`; otherwise pi's default applies), `--temperature` ✗, `--context-tokens` ✓ (selection gate, incl. pi's own scaffolding, and declared as pi's `contextWindow`) |
 | tokens / latency | server `usage` summed over the task's responses; `ttft_model_s` = first assistant event; fastest CLI observed, lowest prompt-token cost |
 
@@ -239,7 +239,7 @@ Requires OpenCode v2 on PATH. Use an OpenAI-compatible `/v1` endpoint, for examp
 
 ```bash
 python3 llmbench.py run --backend opencode --suites smoke
-python3 llmbench.py run --backend opencode                     # 48 tasks; tools+longctx auto-skipped
+python3 llmbench.py run --backend opencode                     # 48 tasks; backend gates apply
 python3 llmbench.py run --backend opencode --suites agentic    # file ops, shell, fixing a failing unit test
 ```
 
@@ -267,7 +267,7 @@ After any run: artifacts land in the run dir (see the table in Quick start), `re
 - `overall_tps` — completion tokens / total latency (incl. TTFT)
 - `elapsed_s` — run-level suite wall clock, timed monotonically from entering the run (endpoint preflight and task selection included) to the last task completing; `started_at`/`finished_at` bracket only warmup plus the tasks, so the two can differ by the setup time. On its own `report.md` row below the stamps, and in the console summary, as `elapsed: 30m 13s`; a `run.json` without the field falls back to the stamp gap when re-rendered.
 - tokens — from server `usage` when the backend reports it (`token_source=server`: codex/claude/pi/opencode — cumulative over the task's internal API calls **including the harness system prompt**; api — the stream's usage chunk). Otherwise prompt and final response are estimated at ~4 chars/token (`token_source=estimate`, e.g. `dsh`, and `api` against engines with no streamed usage). Pi's all-zero normalized usage is treated as unavailable; if any assistant turn lacks usable usage, the task total is estimated rather than presented as a complete server total. `completion_tokens` **includes reasoning tokens**
-- **`passed` vs `content_ok`** — two readings of every scored task. `passed` is the strict contract verdict (the answer line must *be* the value). `content_ok` answers a different question: was the value delivered at all, ignoring markdown, quotes, a unit or a prose lead-in — `ANSWER: **408**`, `ANSWER: 408 items`, `ANSWER: A is the knight` all deliver. Only answer-shaped verifiers (`exact`, `answer`, `math`, `gridpath`, a tool task's `answer`) split the two; constraint, unittest, file and post-run verdicts mirror `passed` because their form *is* the content. Aggregates: `totals.n_content` and `suites.<s>.content/content_rate`; the console summary and `report.md` show `content` only where it exceeds the strict pass count (the `report.md` scorecard always shows the column, so older runs render `—`), `compare` gets a `value delivered` row, and a task `.md` says `(value delivered, answer line not exact)`. The split itself does not relax strict scoring; subsequent verifier corrections can change comparability, so check workload fingerprints and warnings. `content_ok` is a formatting signal, never a correctness claim — `ANSWER: A is the knave` reads as delivered
+- **`passed` vs `content_ok`** — two readings of every scored task. `passed` is the strict contract verdict (the answer line must *be* the value). `content_ok` answers a different question: was the value delivered at all, ignoring markdown, quotes, a unit or a prose lead-in — `ANSWER: **408**`, `ANSWER: 408 items`, `ANSWER: A is the knight` all deliver. Answer-shaped verifiers (`exact`, `answer`, `math`, `gridpath`, a tool task's `answer`) and `workflow_decision` split the two. Constraint, unittest, file, patch and post-run verdicts mirror `passed`. Aggregates: `totals.n_content` and `suites.<s>.content/content_rate`; the console summary and `report.md` show `content` only where it exceeds the strict pass count (the `report.md` scorecard always shows the column, so older runs render `—`), `compare` gets a `value delivered` row, and a task `.md` notes when matching content was delivered in the wrong form. The split itself does not relax strict scoring; subsequent verifier corrections can change comparability, so check workload fingerprints and warnings. `content_ok` is a formatting signal, never a correctness claim — `ANSWER: A is the knave` reads as delivered
 
 The `api` backend is the reference for pure server metrics; CLI numbers include harness overhead. **Run backends sequentially when they share one endpoint** (e.g. this host's single vLLM) — parallel runs contend on the NPU and corrupt each other's latency/throughput.
 
@@ -298,23 +298,44 @@ All tasks are original and deterministic (no dataset downloads, no network neede
 | `agentic` | 5 | CLI-only: create a file with exact content, sum a data file, shell-compute, script-and-run word count, fix a failing unit test in a provided repo | file-content / `ANSWER:` math / post-task command re-run (dsh, codex, claude, pi) |
 | `mullang` | 8 | prompts in zh / ja / ko / ar / ru / de / es / hi — word problems, a grid path (ru), a 2-sentence constraint (de), a knights-&-knaves (es), exact word count in Devanagari (hi, `script` check) | existing verifiers (math / gridpath / constraints / answer) + script check |
 | `longctx` | 7 | opt-in: five retrieval tasks plus numeric synthesis (`sum-32k`) and two-hop lookup (`hops-32k`) with decoys. The existing `needle-8k`, `multi-32k`, and resized `needle-100k` prompts are unchanged by this expansion. `needle-100k-early`, `needle-100k`, and `needle-100k-late` place needles at ~10/50/90% line depth with seeds 304/303/305; this is coverage variation, not an isolated depth experiment. Prompt estimates: ~8.7k / ~34.5k / ~103.2k tokens. All tiers fit the conservative gate for a 128,000/131,072-token window plus pi scaffolding and an explicit 16,384-token output reservation; the heaviest needs ~122.8k estimated tokens. Actual counts depend on the tokenizer; unset output budgets guarantee no headroom | `ANSWER:` exact/ordered or numeric (api + pi; large pi prompts use stdin) |
+| `workflow_decision` | 6 | benchmark evidence, diagnosis, review, tool recovery, context and release decisions | strict JSON object plus content/format diagnostics (api and pi) |
+| `workflow_patch` | 2 | repair a JavaScript adapter or Python config migration by editing only the designated file | withheld behavior checks and workspace scope checks (pi only) |
 
-Test scripts live in `tests/`. From the repository root, `python3 -m tests.selftest` runs fast offline checks: the verifier self-tests plus characterization probes for the CLI backends (argv/env/overlay), the api streaming parser and the strict/content verdict split (no model, no network). `python3 -m unittest discover -s tests -v` runs the scoring, streaming, CLI lifecycle, resource, workload-identity, repeat-statistics, and long-context regressions.
+Test scripts live in `tests/`. From the repository root, `python3 -m tests.selftest` runs fast offline checks: the verifier self-tests plus characterization probes for the CLI backends (argv/env/overlay), the api streaming parser and the strict/content verdict split (no model, no network). `python3 -m unittest discover -s tests -v` runs the scoring, streaming, CLI lifecycle, resource, workload-identity, repeat-statistics, long-context, and workflow regressions.
 
-Coding and agentic tasks execute generated code or shell commands as the local user. Use an isolated disposable host. Embedded test suites require a successful exit, the expected nonzero test count, an out-of-band runner summary, and unchanged protected test files before and after execution. These are integrity checks, not a security sandbox. JSON-only tasks reject fences/prose and validate integer and list-item types; tool tasks validate required argument types and requested values. Corrected scores for these tasks are not directly comparable to older scores.
+Coding, agentic, and workflow patch tasks execute generated code or shell commands as the local user. Use an isolated disposable host. Embedded test suites require a successful exit, the expected nonzero test count, an out-of-band runner summary, and unchanged protected test files before and after execution. These are integrity checks, not a security sandbox. JSON-only tasks reject fences/prose and validate integer and list-item types; tool tasks validate required argument types and requested values. Corrected scores for these tasks are not directly comparable to older scores.
+
+### Short workflows
+
+Run the decision and repair suites separately to apply the recommended run-level budgets. Set `LLMBENCH_ENDPOINT` and `LLMBENCH_MODEL` or pass `--endpoint` and `--model` as usual.
+
+```bash
+python3 llmbench.py run --backend api --suites workflow_decision \
+  --max-tokens 4096 --timeout 120 --retries 0 --concurrency 1
+python3 llmbench.py run --backend pi --suites workflow_patch \
+  --max-tokens 8192 --timeout 300 --retries 0 --concurrency 1 \
+  --pi-tools read,edit,write,bash
+```
+
+The decision tasks use only evidence in their prompts; simulated tool and release records do not exercise real services or installed releases. Strict pass requires one JSON-only reply with the expected keys and values. In `run.json` and task verdicts, `format_ok` indicates that the full reply parses as strict JSON, while `content_ok` can also credit one matching object wrapped in prose or fences.
+
+Patch tasks seed a fresh scratch directory with the implementation and visible test. The visible test must stay unchanged; the grader checks workspace scope before and after running the withheld tests. It scores the edit even without a final reply. A verifier runtime fault such as missing Node is reported as a failed patch verdict with an evaluation error in its detail; model transport errors remain run errors. Use a disposable host. Keep Pi versions, tools, thinking, and discovered configuration consistent, and run without auxiliary extensions, skills or models that could provide extra assistance. Pi's token cap is per model response, not per whole tool session.
+
+The new suites participate in default, `full` and `exhaustive` runs wherever supported. Compare only matching task selections, settings and budgets. Task IDs use unnumbered names such as `workflow_decision/benchmark-audit` and `workflow_patch/config-migration`. Use the new IDs with `--tasks`. Saved runs using the former numbered IDs are unchanged, and `compare` reports them as different tasks. Native workflow fingerprints cover prompts, setup, answer keys and the bundled evaluator; they also differ from legacy adapter fingerprints. A few repetitions can show fixture-level stability, not general model superiority.
 
 ### What each suite actually scores
 
 `tools/search` explicitly requests a web search for the latest stable Python release. It scores the first `search_web` call and argument schema, not query relevance or a search result; no real search runs. The prompt change in 0.4.1 changes the task fingerprint, so comparisons with earlier runs warn.
 
-Of the 63 tasks, 45 decide on the **reply text** and 18 on **behavior** — which is why decoding temperature moves a pass rate at all (counts come from the verifier types, not from the suite names):
+Of the 71 tasks, 51 decide on the **reply text** and 20 on **behavior** — which is why decoding temperature moves a pass rate at all (counts come from the verifier types, not from the suite names):
 
 | verdict class | tasks | where | breaks when the model |
 |---|---|---|---|
 | value on the `ANSWER:` line (14 `answer` + 18 `math`) | 32 | smoke, reasoning, spatial, agentic, mullang, longctx | decorates or explains it → strict fail, `content_ok` pass |
 | move string (`gridpath`) | 2 | spatial (`grid-path`), mullang (`ru-grid`) | writes `up, up, right` instead of `UURR` |
 | whole-reply form (10 `constraints` + 1 `exact`) | 11 | ifeval (8), mullang (`de-constraints`, `hi-words`), `smoke/pong` | adds any prose: word/sentence/line counts, casing, banned chars, first line, JSON shape and the single-word reply all read the **entire** reply |
-| workspace behavior (8 `code` + 1 `file` + 1 `run`) | 10 | coding (8), agentic (`file-create`, `fix-bug`) | nothing — phrasing is irrelevant, only what the code/file does |
+| strict JSON object (`workflow_json`) | 6 | workflow_decision | adds prose or fences, supplies wrong values, or changes the required key set |
+| workspace behavior (8 `code` + 1 `file` + 1 `run` + 2 `workflow_patch`) | 12 | coding (8), agentic (`file-create`, `fix-bug`), workflow_patch | nothing — phrasing is irrelevant, only what the code/file does |
 | tool-call contract (`toolcall`) | 8 | tools | nothing textual — call name/args must match (a string arg is exact modulo case, so `Tokyo` ok, `Tokyo, Japan` not); `tools/no-call-needed` checks the answer line too |
 
 Practical consequence: **greedy (`--temperature 0`) measures reasoning plus terse formatting; endpoint-default sampling measures reasoning plus willingness to obey a format contract under verbosity.** Both are real capability, so nothing is dropped — read the two numbers apart (`passed` vs `content`), and use `--repeat N` when you want adherence as a rate instead of a single coin flip.

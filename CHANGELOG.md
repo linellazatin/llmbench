@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.0
+
+### Added
+
+- Added new suites `workflow_decision` (six JSON decision tasks on API and pi) and `workflow_patch` (two file repairs on pi, with Node.js required for the JavaScript task).
+  - Both are included in default, full and exhaustive runs on eligible backends; existing task fingerprints are unchanged, but native workflow fingerprints differ from adapter runs.
+- Added extra `prompts/` dir that contains:
+  - `interior-design-tool`: full testing prompt suite with specific assets for a uniform assessment
+  - `svg-tests`: simple & straightforward set of requirements/prompts for svg creation + snake game tests
+
 ## 0.4.2
 
 ### Added
