@@ -1,0 +1,30 @@
+{
+  "schema": "orthographic-visual-hull-v1",
+  "front": "chair-front.png",
+  "side": "chair-side.png",
+  "dimensions": [
+    1,
+    1.2,
+    0.8
+  ],
+  "grid": [
+    20,
+    20,
+    20
+  ],
+  "foreground": "any RGB channel <245; ignore alpha",
+  "frontMapping": "column increases with local x, row decreases with local y",
+  "sideMapping": "column increases with local z, row decreases with local y",
+  "localBounds": {
+    "min": [
+      -0.5,
+      0,
+      -0.4
+    ],
+    "max": [
+      0.5,
+      1.2,
+      0.4
+    ]
+  }
+}

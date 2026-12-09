@@ -1,0 +1,77 @@
+[
+  { 
+    "requirements": [ 
+      "Create a cow with clearly recognizable bovine features, including a body, head, four legs, tail, and udder.", 
+      "The cow must have black and white patches for its coloring.", 
+      "Add cow ears, eyes, and snout for facial recognition.", 
+      "Position the cow in a realistic plowing stance, leaning forward as if pulling.", 
+      "The cow's hooves must be colored brown, as if covered in soil from the field.", 
+      "Include a traditional wooden plow with a visible metal blade/share.", 
+      "Depict a wooden yoke across the cow's shoulders, connected to the plow by visible chains.", 
+      "The plow's blade must be partially buried in the soil, actively turning over a chunk of earth.", 
+      "Show at least three distinct, dark furrows in the soil trailing directly behind the plow.", 
+      "The field must be split into a plowed section and an unplowed section, with the cow and plow positioned at the boundary between them.", 
+      "The unplowed section of the field must have short green grass, which is visibly being overturned by the plow.", 
+      "Add a simple background with a clear horizon line and a blue sky containing a yellow sun." 
+    ], 
+    "prompt": "Write `svg` code to file, to draw an image of a cow plowing a field." 
+  },
+  { 
+    "requirements": [ 
+      "Create a recognizable grey dolphin with a streamlined body, dorsal fin, and tail fluke.", 
+      "Show a water surface below the dolphin with a large splash effect at the point where the dolphin has exited the water.", 
+      "Position the dolphin in a dynamic jumping arc, with its entire body in mid-air.", 
+      "Draw a circular, multi-colored hula hoop, and position the dolphin so its mid-section is passing through the center of the hoop.", 
+      "Include a human trainer's arm and hand extending into the frame.", 
+      "The trainer's hand must be holding a small fish by the tail.", 
+      "The dolphin's mouth must be depicted as wide open, just about to bite the body of the fish being held by the trainer." 
+    ], 
+    "prompt": "Write `svg` code to file, for an image of a dolphin jumping out of the water and through a hula hoop to bite a fish out of its trainers hand." 
+  },
+  { 
+    "requirements": [ 
+      "Draw a tall, cylindrical lighthouse tower with red and white horizontal stripes, positioned on top of a dark, jagged, rocky cliff.", 
+      "Show the lantern room at the top of the lighthouse with a visible, glowing light source inside.", 
+      "Create a powerful beam of light, depicted as a solid, yellow, trapezoidal shape, emanating from the lantern.", 
+      "The light beam must cut across the scene and directly illuminate a specific, treacherous-looking rock jutting out of the water.", 
+      "Establish a night scene with a dark blue sky, where a faint crescent moon and a few stars are partially visible through thin fog.", 
+      "Incorporate a fog effect using semi-transparent white shapes, which is thickest around the base of the cliff and thins out towards the sky.", 
+      "Depict dark, churning water with large, white-capped waves shown actively crashing against both the base of the cliff and the illuminated rock." 
+    ], 
+    "prompt": "Write `svg` code to file, for an image of a lighthouse on a rocky cliff, with its light beam cutting through a foggy night." 
+  },
+  { 
+    "requirements": [ 
+      "Create a primary circular plate to serve as the base for the food.", 
+      "Include several pieces of nigiri sushi, differentiating toppings by color (red for tuna, orange for salmon). One piece of salmon nigiri must have a small dab of green wasabi on top.", 
+      "Add at least one type of maki roll (sushi roll), showing the outer layer of nori (seaweed) and the cross-section of rice and fillings.", 
+      "Include a few slices of sashimi (raw fish without rice), arranged artfully on the plate, with a visible empty space where one piece of nigiri was removed.", 
+      "Place a small, shallow bowl on the side, filled with dark brown soy sauce that has ripples on its surface.", 
+      "Include a pair of chopsticks, positioned to be actively lifting a piece of tuna nigiri from the plate. The fish on the lifted nigiri must be slightly darkened at the tip, as if it has just been dipped in the soy sauce.", 
+      "Include a small mound of green wasabi and a pile of pink pickled ginger (gari) as garnishes on the plate.", 
+      "Arrange all elements in a visually appealing composition, focusing on the action of eating.", 
+      "The overall image should have a clean and fresh aesthetic." 
+    ], 
+    "prompt": "Write `svg` code to file, for an image of a plate of sushi and sashimi, with chopsticks and a small bowl of soy sauce." 
+  },
+  {
+    "requirements": [
+      "Create one self-contained animated SVG, 800x500 viewBox, with no external assets.",
+      "Draw a recognizable brown-and-white pelican riding a red bicycle on a green ground line.",
+      "The bicycle must have exactly two equal-size wheels whose bottoms share the same y coordinate, a visible diamond frame, a seat, handlebar, crank and two pedals.",
+      "The pelican must sit above the seat, have two orange legs reaching the pedals, a long orange beak pointing toward (but not touching) the handlebar, one visible eye and wings.",
+      "Animate both wheels around their own hubs, animate the crank and pedals around the bottom bracket, and add a subtle body bob. Use SVG animate/animateTransform only; do not use external JavaScript.",
+      "After generating, mentally verify: two wheels, equal radii, same ground level, bird on bike, beak separated from handlebar, both feet connected to pedals, and valid XML.",
+      "Return only the written SVG to file."
+    ]
+  },
+  {
+    "task": "Write a classic, fully playable Snake game contained entirely within a single, clean index.html file (combining HTML, CSS, and vanilla JavaScript inline). No external asset dependencies or package installations are allowed.",
+    "requirements": [
+      "Game Board & Grid: Render a clean, centered 20x20 grid canvas inside a modern, colorful container.",
+      "Snake Mechanics: a) The snake starts with a length of 3 segments moving in a default direction. b) The snake continuously moves and grows by 1 segment whenever it eats the food item. c) Score increases with every food item eaten, and display a live score counter (plus high score tracking using localStorage).",
+      "Controls: a) Support movement via both Arrow Keys and WASD keys. b) Prevent 180-degree immediate reverse-direction bugs (e.g., moving right and pressing left shouldn't cause an instant self-collision). c) Include visible on-screen touch/click buttons for mobile or mouse players (Up, Down, Left, Right, Pause, Restart).",
+      "Game Loop & State Management: a) Include Start, Pause (P or button), and Game Over / Restart states. b) Game Over triggers cleanly with a clear message and restart option if the snake hits the canvas wall or runs into its own body. c) Ensure a smooth tick-rate speed (roughly 100ms to 150ms per step) that slightly accelerates as the score increases."
+    ]
+  }
+]

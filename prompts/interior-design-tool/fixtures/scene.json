@@ -1,0 +1,247 @@
+{
+  "schema": "interior-assessment-v1",
+  "units": "meters",
+  "axes": {
+    "up": "y",
+    "plan": [
+      "x",
+      "z"
+    ]
+  },
+  "wallHeight": 2.7,
+  "wallThickness": 0.15,
+  "outline": [
+    [
+      0,
+      0
+    ],
+    [
+      8,
+      0
+    ],
+    [
+      8,
+      4
+    ],
+    [
+      5,
+      4
+    ],
+    [
+      5,
+      6
+    ],
+    [
+      0,
+      6
+    ]
+  ],
+  "walls": [
+    {
+      "id": "w1",
+      "a": [
+        0,
+        0
+      ],
+      "b": [
+        8,
+        0
+      ]
+    },
+    {
+      "id": "w2",
+      "a": [
+        8,
+        0
+      ],
+      "b": [
+        8,
+        4
+      ]
+    },
+    {
+      "id": "w3",
+      "a": [
+        8,
+        4
+      ],
+      "b": [
+        5,
+        4
+      ]
+    },
+    {
+      "id": "w4",
+      "a": [
+        5,
+        4
+      ],
+      "b": [
+        5,
+        6
+      ]
+    },
+    {
+      "id": "w5",
+      "a": [
+        5,
+        6
+      ],
+      "b": [
+        0,
+        6
+      ]
+    },
+    {
+      "id": "w6",
+      "a": [
+        0,
+        6
+      ],
+      "b": [
+        0,
+        0
+      ]
+    },
+    {
+      "id": "w7",
+      "a": [
+        5,
+        0
+      ],
+      "b": [
+        5,
+        4
+      ]
+    },
+    {
+      "id": "w8",
+      "a": [
+        0,
+        3
+      ],
+      "b": [
+        5,
+        3
+      ]
+    }
+  ],
+  "openings": [
+    {
+      "id": "door-entry",
+      "wallId": "w1",
+      "kind": "door",
+      "style": "hinged",
+      "offset": 2,
+      "width": 1,
+      "height": 2.1,
+      "sill": 0,
+      "open": 1
+    },
+    {
+      "id": "door-double",
+      "wallId": "w8",
+      "kind": "door",
+      "style": "double",
+      "offset": 2,
+      "width": 1.6,
+      "height": 2.1,
+      "sill": 0,
+      "open": 1
+    },
+    {
+      "id": "door-slide",
+      "wallId": "w7",
+      "kind": "door",
+      "style": "sliding",
+      "offset": 1.5,
+      "width": 0.9,
+      "height": 2.1,
+      "sill": 0,
+      "open": 1
+    },
+    {
+      "id": "window-east",
+      "wallId": "w2",
+      "kind": "window",
+      "offset": 2,
+      "width": 1.2,
+      "height": 1,
+      "sill": 0.9,
+      "mullionsX": 2,
+      "mullionsY": 1
+    },
+    {
+      "id": "window-north",
+      "wallId": "w5",
+      "kind": "window",
+      "offset": 2,
+      "width": 1.4,
+      "height": 1.2,
+      "sill": 0.8,
+      "mullionsX": 1,
+      "mullionsY": 1
+    }
+  ],
+  "beams": [
+    {
+      "id": "beam-1",
+      "a": [
+        1,
+        2
+      ],
+      "b": [
+        4,
+        2
+      ],
+      "bottom": 2.35,
+      "width": 0.2,
+      "height": 0.25
+    }
+  ],
+  "furniture": [
+    {
+      "id": "table-1",
+      "kind": "table",
+      "position": [
+        3.5,
+        0,
+        1.5
+      ],
+      "dimensions": [
+        1.2,
+        0.75,
+        0.8
+      ],
+      "yaw": 0
+    },
+    {
+      "id": "sofa-1",
+      "kind": "sofa",
+      "position": [
+        2,
+        0,
+        4.7
+      ],
+      "dimensions": [
+        2,
+        0.85,
+        0.9
+      ],
+      "yaw": 0
+    }
+  ],
+  "spawn": [
+    1,
+    1.65,
+    1
+  ],
+  "conventions": {
+    "offset": "meters from wall.a to opening center along a->b",
+    "dimensions": "[width,height,depth]",
+    "yaw": "degrees; 0 faces +z",
+    "open": "0 closed, 1 fully open; hinged/double rotate 90 degrees, sliding translates clear of opening",
+    "mullionsX": "interior vertical divider count",
+    "mullionsY": "interior horizontal divider count"
+  }
+}
