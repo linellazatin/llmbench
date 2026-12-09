@@ -78,7 +78,7 @@ class SuiteSelectionTests(unittest.TestCase):
         self.assertFalse(self.variants & {t["id"] for t in selected})
 
     def test_cli_presets_reach_selection_with_expected_task_counts(self):
-        for preset, count in (("full", 56), ("exhaustive", 58)):
+        for preset, count in (("full", 62), ("exhaustive", 64)):
             with self.subTest(preset=preset), tempfile.TemporaryDirectory() as tmp, \
                     patch.object(L, "run_suite", return_value={}) as runner, \
                     patch.object(L, "write_outputs"), patch.object(L, "console_summary"), \

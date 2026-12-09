@@ -31,6 +31,7 @@ import platform
 import queue
 import random
 import re
+import runpy
 import shutil
 import statistics
 import subprocess
@@ -42,9 +43,10 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Callable, Optional
 
-VERSION = "0.4.2"
+VERSION = "0.5.0"
 SCHEMA = 1
 SCORING_REVISION = 1  # bump when shared verifier semantics change
 _CI95_METHOD = "repeat-means-student-t"
@@ -3290,6 +3292,11 @@ SUITES: dict[str, list[dict]] = {
     "mullang": MULLANG_TASKS,
     "longctx": LONGCTX_TASKS,
 }
+# Resolve bundled data next to the harness, including when loaded by file path.
+_workflow = runpy.run_path(str(Path(__file__).resolve().parent / "tools/workflow/grade.py"))
+SUITES.update(_workflow["build_suites"](task))
+VERIFIERS.update(workflow_json=_workflow["grade_json"], workflow_patch=_workflow["grade_patch"])
+del _workflow
 # Synthetic function-call tasks are supported by api and the pi tool adapter.
 for _t in TOOLS_TASKS:
     _t.setdefault("backends", ["api", "pi"])
@@ -3582,16 +3589,19 @@ def run_suite(cfg: RunConfig, out_dir: str, log: Callable[[str], None] = print) 
             "resources": ("sampled at --sample-interval; chip stats are avg/min/peak/p50/p95; "
                            "proc_cpu_pct/proc_rss_mb cover the CLI process tree on cli backends"),
             "status": ("pass/fail = a scored verdict; error = the task never produced a "
-                       "verdict (transport, timeout, crash, endpoint rejection). An empty "
-                       "response is never a pass: reasoning-without-answer is a fail, a "
-                       "totally empty one is an error"),
+                       "verdict (transport, timeout, crash, endpoint rejection). When a "
+                       "reply is required, reasoning without an answer is a fail and a "
+                       "totally empty response is an error. Workspace verifiers can score "
+                       "without reply text."),
             "content_ok": ("per-verdict, alongside the strict `passed`: the expected "
                            "value was delivered even though it was decorated (markdown, "
                            "units, prose) — for ANSWER-line tasks it must lead the line, "
-                           "for whole-reply tasks it must appear as a whole word. totals: "
-                           "n_content / content_rate per suite. Only answer-shaped "
-                           "verifiers split the two; constraint, unittest, file and "
-                           "tool-contract verdicts mirror `passed`"),
+                           "for whole-reply exact tasks it must appear as a whole word; "
+                           "workflow JSON tasks require one matching object. Totals: "
+                           "n_content / content_rate per suite. Constraint, unittest, "
+                           "workspace patch, file and tool-contract verdicts mirror `passed`."),
+            "format_ok": ("workflow JSON verdicts only: the full reply parses as strict "
+                          "JSON, independently of whether its values match"),
             "truncated": "true when the server stopped with finish_reason=length (output budget hit; completion_tokens includes reasoning)",
             "retryable": ("false for a deterministic HTTP 4xx rejection (unsupported "
                           "parameter, context too long): --retries does not replay it. "
@@ -3682,7 +3692,7 @@ def run_one_task(cfg: RunConfig, t: dict, backend: Any, prober: NPUProber,
     shutil.rmtree(scratch, ignore_errors=True)
     os.makedirs(scratch, exist_ok=True)
     for fname, content in (t.get("setup") or {}).items():
-        with open(os.path.join(scratch, fname), "w") as f:
+        with open(os.path.join(scratch, fname), "w", encoding="utf-8") as f:
             f.write(content)
 
     remote = getattr(cfg, "lgtserver", "")
@@ -3765,11 +3775,8 @@ def run_one_task(cfg: RunConfig, t: dict, backend: Any, prober: NPUProber,
         res["overall_tps"] = round(result.completion_tokens / result.total_s, 2)
 
     # verdict
-    # `file` / `run` / `code` verifiers score the workspace (a created file, a
-    # re-run test suite, a written solution.py) and not only the reply — an
-    # agent that did the work but said nothing still deserves a real verdict
-    # instead of a silent no-verdict pass.
-    workspace_verifier = t["verify"]["type"] in ("file", "run", "code")
+    # Workspace verifiers score edits even if the agent returns no text.
+    workspace_verifier = t["verify"]["type"] in ("file", "run", "code", "workflow_patch")
     if not result.error and (result.text or result.tool_calls or workspace_verifier):
         try:
             verifier = VERIFIERS.get(t["verify"]["type"])
@@ -3779,7 +3786,7 @@ def run_one_task(cfg: RunConfig, t: dict, backend: Any, prober: NPUProber,
             else:
                 ctx = {"response": result.text, "tool_calls": result.tool_calls,
                        "tools": t.get("tools"), "task_id": rid,
-                       "out_dir": out_dir, "scratch": scratch}
+                       "out_dir": out_dir, "scratch": scratch, "setup": t.get("setup")}
                 res["verdict"] = verifier(ctx, t["verify"])
                 res["status"] = "pass" if res["verdict"]["passed"] else "fail"
                 # verifiers that compare a delivered value report both readings;
@@ -3829,8 +3836,10 @@ def run_one_task(cfg: RunConfig, t: dict, backend: Any, prober: NPUProber,
     try:
         r3 = lambda v: round(v, 3) if isinstance(v, (int, float)) else v  # noqa: E731
         vd = res.get("verdict") or {}
-        status_note = ("  (value delivered, answer line not exact)"
-                       if vd.get("content_ok") and not vd.get("passed") else "")
+        status_note = ""
+        if vd.get("content_ok") and not vd.get("passed"):
+            status_note = ("  (matching object, reply is not JSON-only)" if "format_ok" in vd
+                           else "  (value delivered, answer line not exact)")
         with open(os.path.join(task_dir, f"{task_key}.md"), "w") as f:
             f.write(f"# {rid}\n\n- suite: {t['suite']}\n- backend: {cfg.backend}\n"
                     f"- task fingerprint: {res['task_fingerprint']}\n"
