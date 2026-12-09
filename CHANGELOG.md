@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.5.0
+
+### Added
+
+- Added new suites `workflow_decision` (six JSON decision tasks on API and pi) and `workflow_patch` (two file repairs on pi, with Node.js required for the JavaScript task).
+  - Both are included in default, full and exhaustive runs on eligible backends; existing task fingerprints are unchanged, but native workflow fingerprints differ from adapter runs.
+- Added extra `prompts/` dir that contains:
+  - `interior-design-tool`: full testing prompt suite with specific assets for a uniform assessment
+  - `svg-tests`: simple & straightforward set of requirements/prompts for svg creation + snake game tests
+- Output now prints the suite wall clock as its own row under the start/finish stamps in `report.md`, matching the console summary; runs recorded without `elapsed_s` derive it from those stamps when re-rendered.
+- Added pi thinking and text event timings and an explicitly approximate text-delta rate without treating events as tokens. API runs also record the corresponding request-relative content timing and interval-based rate.
+- Added opt-in `--lgtserver` / `-lgts` remote host resource sampling for `run` and `sample` (see [Resource sampling - llamagputop HTTP wrapper](README.md#resource-sampling)).
+
+### Changed
+
+- Clarify CLI timing origins and preserve unavailable metrics as null.
+- Include pi cache-read and cache-write input tokens in prompt totals; estimate task usage when any assistant turn lacks usable usage.
+
 ## 0.4.1
 
 ### Changed

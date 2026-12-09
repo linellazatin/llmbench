@@ -63,7 +63,7 @@ class PiToolSuiteTests(unittest.TestCase):
         self.assertIsNone(outcome.error)
 
     def test_pi_presets_include_the_new_tasks(self):
-        for suites, expected in (([], 56), (["full"], 61), (["exhaustive"], 63)):
+        for suites, expected in (([], 64), (["full"], 69), (["exhaustive"], 71)):
             with self.subTest(suites=suites):
                 tasks, _, _ = L.selected_tasks(config(suites=suites))
                 self.assertEqual(len(tasks), expected)

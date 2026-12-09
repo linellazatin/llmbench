@@ -78,7 +78,7 @@ class SuiteSelectionTests(unittest.TestCase):
         self.assertFalse(self.variants & {t["id"] for t in selected})
 
     def test_cli_presets_reach_selection_with_expected_task_counts(self):
-        for preset, count in (("full", 56), ("exhaustive", 58)):
+        for preset, count in (("full", 62), ("exhaustive", 64)):
             with self.subTest(preset=preset), tempfile.TemporaryDirectory() as tmp, \
                     patch.object(L, "run_suite", return_value={}) as runner, \
                     patch.object(L, "write_outputs"), patch.object(L, "console_summary"), \
@@ -201,6 +201,32 @@ class WorkloadTests(unittest.TestCase):
         _, saved = self.compare([run, run])
         self.assertNotRegex(saved, r"\d[\d.]* ±\d")
 
+    def test_api_report_and_compare_show_interval_rate_with_legacy_missing(self):
+        old = self.make_run([L.SMOKE_TASKS[0]])
+        old['config'].update(endpoint='http://example/v1', repeat=1, max_tokens=None, temperature=None)
+        old.update(started_at='legacy', host={})
+        old['totals'].pop('content_delta_rate', None)
+        current = copy.deepcopy(old)
+        current['totals']['content_delta_rate'] = L.stats([2.0])
+        self.assertIn('| API text delta intervals/s (approximate) | — |', L.render_report_md(old))
+        self.assertIn('| API text delta intervals/s (approximate) | avg 2', L.render_report_md(current))
+        _, comparison = self.compare([old, current])
+        self.assertIn('| API text delta intervals/s (not tokens) | — | avg 2', comparison)
+
+    def test_legacy_pi_report_and_compare_do_not_invent_stream_metrics(self):
+        run = self.make_run([L.SMOKE_TASKS[0]])
+        run['config'].update(backend='pi', endpoint='http://example/v1', repeat=1,
+                             max_tokens=None, temperature=None)
+        run.update(started_at='legacy', host={})
+        for key in ('ttft_first_text_event_s', 'content_delta_rate'):
+            run['totals'].pop(key, None)
+        report = L.render_report_md(run)
+        self.assertIn('| first text delta (spawn-relative) | — |', report)
+        self.assertIn('| text stream (delta chunks/s; approximate) | — |', report)
+        _, comparison = self.compare([run, run])
+        self.assertIn('| pi first text delta (spawn-relative s) | — | — |', comparison)
+        self.assertIn('| pi text delta intervals/s (not tokens) | — | — |', comparison)
+
     def test_legacy_runs_are_unknown_not_retroactively_fingerprinted(self):
         old = self.make_run(L.SMOKE_TASKS)
         del old["workload"]
@@ -278,6 +304,45 @@ class RepeatStatisticsTests(unittest.TestCase):
         L.console_summary(run, lines.append)
         self.assertNotIn("±", "\n".join(lines))
         self.assertNotIn("±", L.render_report_md(run))
+
+
+class RunElapsedTests(unittest.TestCase):
+    """The suite wall clock reaches report.md, not just the console summary."""
+
+    def run_dict(self, **overrides):
+        rows = [result("smoke/pong", 0, 1), result("smoke/pong", 1, 3)]
+        run = {"config": {"backend": "api", "model": "m", "endpoint": "fake",
+                          "repeat": 2, "temperature": None, "max_tokens": None},
+               "totals": L.compute_totals(rows), "tasks": rows, "host": {},
+               "started_at": "2026-12-06T04:29:55.255Z"}
+        run.update(overrides)
+        return run
+
+    def test_recorded_elapsed_is_rendered_in_report_and_console(self):
+        run = self.run_dict(elapsed_s=1813.5,
+                            finished_at="2026-12-06T05:00:08.778Z")
+        report = L.render_report_md(run)
+        self.assertIn("- started: 2026-12-06T04:29:55.255Z"
+                      "  ·  finished: 2026-12-06T05:00:08.778Z\n"
+                      "- elapsed: 30m 13s", report)
+        lines = []
+        L.console_summary(run, lines.append)
+        self.assertIn("elapsed: 30m 13s", "\n".join(lines))
+
+    def test_legacy_runs_derive_elapsed_from_timestamps(self):
+        run = self.run_dict(finished_at="2026-12-06T04:30:55.255Z")
+        self.assertIn("elapsed: 1m 00s", L.render_report_md(run))
+
+    def test_unusable_stamps_yield_no_elapsed_label(self):
+        for run in (self.run_dict(started_at="legacy"),
+                    self.run_dict(started_at="legacy",
+                                  finished_at="2026-12-06T05:00:08.778Z"),
+                    self.run_dict(elapsed_s=None, finished_at=None)):
+            report = L.render_report_md(run)
+            self.assertNotIn("elapsed:", report)
+            lines = []
+            L.console_summary(run, lines.append)
+            self.assertNotIn("elapsed:", "\n".join(lines))
 
 
 class LongContextCoverageTests(unittest.TestCase):

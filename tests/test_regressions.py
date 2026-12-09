@@ -216,6 +216,80 @@ class ApiStreamTests(unittest.TestCase):
                 server.shutdown()
                 thread.join(timeout=2)
 
+    def test_real_api_stream_interval_excludes_post_content_delay(self):
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+            def do_POST(self):
+                self.rfile.read(int(self.headers['Content-Length']))
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.end_headers()
+                for content in ('po', 'ng'):
+                    payload = {'choices': [{'delta': {'content': content}}]}
+                    self.wfile.write(('data: ' + json.dumps(payload) + '\n\n').encode())
+                    self.wfile.flush()
+                    if content == 'po':
+                        time.sleep(0.3)
+                time.sleep(0.4)
+                self.wfile.write(b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+                self.wfile.flush()
+        with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                backend = L.ApiBackend(f'http://127.0.0.1:{server.server_port}/v1', 'm')
+                outcome = backend.run({'prompt': 'hi'}, 'unused', lambda pid: None)
+                self.assertIsNone(outcome.error)
+                self.assertEqual(outcome.text, 'pong')
+                self.assertIsNotNone(outcome.content_delta_rate)
+                self.assertEqual(outcome._api_content_intervals, 1)
+                self.assertLess(outcome._api_content_interval_seconds, outcome.total_s - 0.25)
+            finally:
+                server.shutdown()
+                thread.join(timeout=2)
+
+    def test_content_interval_rate_excludes_reasoning_and_tool_gaps(self):
+        backend = L.ApiBackend('http://fake/v1', 'm')
+        chat = L.ChatResult()
+        calls = {}
+        def delta(value):
+            backend._apply_delta(chat, {'delta': value}, 0, calls)
+        with patch.object(L.time, 'monotonic', side_effect=[1., 2., 10., 11., 12., 20., 21.]):
+            delta({'content': 'a'})
+            delta({'content': 'b'})
+            delta({'reasoning': 'think'})
+            delta({'content': 'c'})
+            delta({'content': 'd'})
+            delta({'tool_calls': [{'index': 0, 'function': {'name': 'f'}}]})
+            delta({'content': 'e'})
+            delta({'content': 'f'})
+        with patch.object(backend, 'chat', return_value=chat):
+            outcome = backend.run({'prompt': 'hi'}, 'unused', lambda pid: None)
+        self.assertEqual(outcome.ttft_first_text_event_s, 1.)
+        self.assertEqual(outcome.content_delta_rate, 1.)
+        self.assertEqual(chat.content_chunks, 6)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(L, 'ResourceSampler') as sampler:
+            sampler.return_value.samples = []
+            result = L.run_one_task(SimpleNamespace(backend='api', sample_interval=1),
+                                    L.SMOKE_TASKS[0], SimpleNamespace(run=lambda *args: outcome),
+                                    SimpleNamespace(backend=None, container=None), tmp, 0)
+            artifact = Path(tmp, 'tasks', 'smoke__pong.md').read_text()
+        self.assertEqual(result['api_stream_metrics']['text_intervals'], 3)
+        self.assertEqual(result['api_stream_metrics']['text_interval_seconds'], 3.)
+        self.assertEqual(result['content_delta_rate'], 1.)
+        self.assertIn('request-relative', artifact)
+
+    def test_api_delta_rate_requires_a_measurable_interval(self):
+        backend = L.ApiBackend('http://fake/v1', 'm')
+        for seconds, expected in ((0.0, None), (0.249, None), (0.25, 4.0)):
+            with self.subTest(seconds=seconds):
+                chat = L.ChatResult(text='pong', content_intervals=int(seconds > 0),
+                                    content_interval_seconds=seconds)
+                with patch.object(backend, 'chat', return_value=chat):
+                    outcome = backend.run({'prompt': 'hi'}, 'unused', lambda pid: None)
+                self.assertEqual(outcome.content_delta_rate, expected)
+
     def test_model_ttft_uses_first_reasoning_not_content(self):
         chat = L.ChatResult(text="pong", reasoning="thinking",
                             ttft_first_content_s=9, ttft_first_reasoning_s=1,

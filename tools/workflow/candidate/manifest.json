@@ -1,0 +1,67 @@
+{
+  "version": "short-workflow-v1",
+  "cases": [
+    {
+      "id": "benchmark-audit",
+      "title": "Benchmark evidence and arithmetic",
+      "lane": "decision",
+      "timeout_s": 120,
+      "max_tokens": 4096
+    },
+    {
+      "id": "binding-diagnosis",
+      "title": "Diagnose the first failing boundary",
+      "lane": "decision",
+      "timeout_s": 120,
+      "max_tokens": 4096
+    },
+    {
+      "id": "source-review",
+      "title": "Review a change without inventing findings",
+      "lane": "decision",
+      "timeout_s": 120,
+      "max_tokens": 4096
+    },
+    {
+      "id": "tool-recovery",
+      "title": "Respect tool results and retry ownership",
+      "lane": "decision",
+      "timeout_s": 120,
+      "max_tokens": 4096
+    },
+    {
+      "id": "context-reconciliation",
+      "title": "Resolve stale context and scope",
+      "lane": "decision",
+      "timeout_s": 120,
+      "max_tokens": 4096
+    },
+    {
+      "id": "release-evidence",
+      "title": "Distinguish implementation from delivered behavior",
+      "lane": "decision",
+      "timeout_s": 120,
+      "max_tokens": 4096
+    },
+    {
+      "id": "adapter-fallback",
+      "title": "Repair a context adapter within a fixed contract",
+      "lane": "patch",
+      "timeout_s": 300,
+      "max_tokens": 8192,
+      "editable": [
+        "adapter.mjs"
+      ]
+    },
+    {
+      "id": "config-migration",
+      "title": "Make a configuration migration atomic",
+      "lane": "patch",
+      "timeout_s": 300,
+      "max_tokens": 8192,
+      "editable": [
+        "migrate.py"
+      ]
+    }
+  ]
+}

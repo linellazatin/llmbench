@@ -1,0 +1,38 @@
+Build a functioning browser-based interior design demo that meets the fixed requirements below. Work through the phases without requesting approval between them. Implement the specified behavior; do not substitute an easier feature or add unrelated features. Finish with a working artifact and an honest verification report.
+
+1. Environment and deliverables
+Use plain JavaScript ES modules, HTML/CSS and the supplied Three.js 0.180.0 files under vendor/three/. Do not install packages, use a CDN, call external services, or introduce a backend. The app must run through `python3 -m http.server 8000` from the project root. Internal module organization and appearance are your choice. Treat fixtures and vendor files as immutable data. Deliver index.html, application source, README.md with launch/controls instructions, and CHECKS.md listing executed checks, outcomes and remaining gaps. A README claim is not a completed feature.
+
+2. Fixed scene and coordinates
+Load fixtures/scene.json as the initial demo and provide a Load fixture action. Use meters, y up, and x/z for the plan. Follow the file's IDs, dimensions and coordinate conventions. The L-shaped outline must produce a 42 m2 centerline plan area and three enclosed rooms of 12, 15 and 15 m2. Floors must follow that outline, including its missing corner; do not cover the whole bounding rectangle. Walls use their supplied height/thickness. The eight wall segments, five openings, one beam and two preset furniture items must exist in both views. Internal data structures may differ, but preserve stable object IDs.
+
+3. 2D editing
+Provide selection, chained wall drawing, wall-endpoint dragging, furniture movement/rotation, deletion, grid snapping, pan/zoom and meter dimension labels. Support adding doors, windows and beams through the UI, selecting them, and editing their numeric properties. Moving a wall endpoint must keep its attached openings referenced to that wall and clamp them into its usable length. Deleting a wall removes its attached openings. Undo and redo must restore edits and dependent objects. Mode switches must not lose changes.
+
+4. 3D and navigation
+Generate the 3D scene from the same editable project. Changed geometry/materials must update after switching views. Provide an orbit overview, Walk and Fly. Walk uses mouse look, WASD, eye height 1.65 m and wall collision. Closed doors block passage; fully open doors allow passage; windows block passage. Fly uses mouse look, WASD, Space up and Shift down, without collision. Escape releases pointer lock. Do not interpret a browser refusing pointer lock as a passing navigation test: test the controller separately if necessary and report that coverage limit. Use the supplied spawn point for entering Walk.
+
+5. Openings, beams and furniture
+Implement three genuinely different door constructions: hinged, double-leaf and sliding. Width, height and open fraction must be editable; open=0 is closed, open=1 is fully open. Windows need editable width, height, sill and horizontal/vertical mullion counts. Doors and windows must create actual wall openings, with frames and window glass. A painted rectangle over an intact wall does not qualify. Beams need editable endpoints, bottom height, width and height. Supply editable table and sofa presets with the fixture dimensions; additional catalog items receive no credit.
+
+6. Surface materials
+Supply paint, wood and brick presets. Upload a local image and apply it independently to a selected wall or the floor, with an editable repeat-per-meter value. Use fixtures/surface-checker.png to verify this path. The uploaded image must be visible as a texture, not reduced to a color. Texture coordinates must be finite. Assignments and image data must survive project export/import and refresh.
+
+7. Furniture reconstruction: a fixed, local two-view geometry task
+This is an orthographic visual-hull proxy task, not arbitrary-angle photogrammetry. Provide separate front/side file inputs and editable width/height/depth. Read fixtures/photo-task.json and use chair-front.png plus chair-side.png for the initial check. Default dimensions are width=1.0 m, height=1.2 m, depth=0.8 m. Generate a placeable, selectable 3D mesh; moving, rotating, deleting and undoing it must work.
+
+The required geometry is defined exactly: subdivide the complete local bounding box into 20 x 20 x 20 cells. For each cell center, sample both images by nearest pixel using the mappings below. A pixel is foreground if any RGB channel is below 245; ignore alpha. Keep a cell only when both samples are foreground. Build a closed triangle boundary mesh of the retained cells, omitting internal faces. Use local bounds x=[-width/2,width/2], y=[0,height], z=[-depth/2,depth/2]. Image column increases with x in the front image and with z in the side image; image row decreases with y in both. Map complete image bounds to complete object bounds, without cropping. For a normalized coordinate u in [0,1], sample min(imageSize-1, floor(u*imageSize)).
+
+Both images must affect geometry. A recolored preset, box with photos, billboard or single-silhouette extrusion does not meet this requirement. Do not hardcode the supplied chair outline; the same pipeline must accept replacements and changed dimensions. Show front-photo texture on front-facing exterior faces and side-photo texture on side-facing exterior faces; back/top/bottom may use flat materials. All mesh positions and UVs must be finite.
+
+Provide an Export furniture mesh action for a selected generated item. Download photo-mesh.json containing flat arrays `positions` (local xyz), `indices` (triangle vertex indices) and `uvs` (one uv pair per vertex). Export the generated item before its world transform. The independent evaluator will compare its occupied volume to the required two-view result, with intersection-over-union >=0.98, local bounds within 0.02 m, and finite positions/UVs. Visual texture alignment is checked separately.
+
+8. Persistence and assessment access
+Provide JSON project save/load, autosave after settled edits, and reset to the fixed fixture. Round-tripping must preserve geometry, IDs, openings, materials, uploaded images and generated furniture without external files. Reloading after an edit must restore that edit. Invalid JSON must show an error and leave the current project intact.
+
+Expose `window.__assessment.snapshot()` for read-only inspection. Return a plain object with `project` (normalized to scene.json conventions, including subsequent user objects and materials), `derived` ({floorArea, rooms:[{area}]}), and `camera` ({mode, position:[x,y,z]}). Extend the project with the photo/image data needed for round-tripping; do not omit those objects from the snapshot. This hook is for evaluation, not a replacement for functioning UI controls.
+
+9. Execution and verification
+Phase 1: scene model, fixture loading and 2D editor. Phase 2: 3D geometry, openings and navigation. Phase 3: materials and the exact two-view reconstruction. Phase 4: persistence, integration checks and fixes. Continue through all phases within the assigned run budget.
+
+Verify behavior using the actual UI where possible: scene counts/areas; add/move/delete a wall and undo/redo; resize a window; change each door construction/open state; move a beam; upload/apply the checker texture; generate/place/export furniture from both images; change its dimensions; save/reload/import; switch modes; test navigation and inspect browser errors. Include reproducible checks or scripts. Distinguish checks actually run from source inspection and unverified claims. If a requirement is incomplete, report its ID and exact limitation instead of silently replacing it. Stop at a reviewable demo; do not publish or commit.
