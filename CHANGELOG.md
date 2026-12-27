@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.1
+
+### Added
+
+- Added new single drop-in `prompts/`
+  - **autumn-valley**: interactive 3D diorama titled "Autumn Valley Railway" in a single html file using `three.js`
+  - **copperline**: playable, zero-dependency, deterministic factory-logistics and power-grid simulation game
+
 ## 0.5.0
 
 ### Added
