@@ -183,9 +183,11 @@ class WorkflowTests(unittest.TestCase):
                 patch.object(L, "NPUProber", return_value=SimpleNamespace(backend=None, container=None)), \
                 patch.object(L, "ResourceSampler") as sampler, \
                 patch.object(L, "endpoint_preflight"), patch.object(L, "host_facts", return_value={}), \
+                patch.object(L, "cli_provenance", return_value={"binary": "/bin/pi", "version": "9.9.9"}), \
                 patch.object(L, "build_backend", return_value=SimpleNamespace(run=respond)):
             sampler.return_value.samples = []
             run = L.run_suite(cfg, tmp, lambda _: None)
+            self.assertEqual(run["host"]["pi"], {"binary": "/bin/pi", "version": "9.9.9"})
             L.write_outputs(run, tmp)
             saved = json.loads(Path(tmp, "run.json").read_text())
             decision, repair = saved["tasks"]

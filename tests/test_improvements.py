@@ -235,6 +235,50 @@ class WorkloadTests(unittest.TestCase):
         self.assertIn("cannot be verified", saved)
         self.assertNotIn("workload", old)
 
+    def test_cli_provenance_records_resolved_pi_version(self):
+        self.assertIsNone(L.cli_provenance("api"))
+        self.assertIsNone(L.cli_provenance("codex"))
+        with patch.object(L.shutil, "which", return_value="/bin/pi"), \
+                patch.object(L.subprocess, "run") as run:
+            run.return_value = SimpleNamespace(stdout="1.12.0\n")
+            self.assertEqual(L.cli_provenance("pi"), {"binary": "/bin/pi", "version": "1.12.0"})
+        with patch.object(L.shutil, "which", return_value=None):
+            self.assertEqual(L.cli_provenance("pi"), {"binary": None, "version": None})
+        with patch.object(L.shutil, "which", return_value="/bin/pi"), \
+                patch.object(L.subprocess, "run", side_effect=OSError("boom")):
+            self.assertEqual(L.cli_provenance("pi"), {"binary": "/bin/pi", "version": None})
+
+    def test_compare_warns_on_changed_or_missing_pi_host_version(self):
+        def pi_run(version):
+            run = self.make_run([L.SMOKE_TASKS[0]])
+            run["config"]["backend"] = "pi"
+            if version is not None:
+                run["host"] = {"pi": {"binary": "/bin/pi", "version": version}}
+            return run
+        _, saved = self.compare([pi_run("1.11.0"), pi_run("1.12.0")])
+        self.assertIn("pi host version differs between runs", saved)
+        self.assertIn("1.11.0", saved)
+        self.assertIn("1.12.0", saved)
+        _, saved = self.compare([pi_run("1.12.0"), pi_run("1.12.0")])
+        self.assertNotIn("pi host version", saved)
+        _, saved = self.compare([pi_run(None), pi_run("1.12.0")])
+        self.assertIn("pi host version data missing", saved)
+        # Non-pi runs never trigger the pi host checks.
+        _, saved = self.compare([self.make_run([L.SMOKE_TASKS[0]]),
+                                 self.make_run([L.SMOKE_TASKS[0]])])
+        self.assertNotIn("pi host version", saved)
+
+    def test_report_shows_pi_host_version_when_recorded(self):
+        run = self.make_run([L.SMOKE_TASKS[0]])
+        run["config"].update(backend="pi", endpoint="http://example/v1", repeat=1,
+                             max_tokens=None, temperature=None)
+        run.update(started_at="2026-01-01T00:00:00Z",
+                   host={"pi": {"binary": "/bin/pi", "version": "1.12.0"}})
+        report = L.render_report_md(run)
+        self.assertIn("pi host: version `1.12.0` · `/bin/pi`", report)
+        del run["host"]["pi"]
+        self.assertNotIn("pi host:", L.render_report_md(run))
+
 
 class RepeatStatisticsTests(unittest.TestCase):
     def test_one_repeat_never_uses_between_task_variation_as_a_ci(self):

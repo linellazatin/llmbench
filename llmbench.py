@@ -46,7 +46,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 SCHEMA = 1
 SCORING_REVISION = 1  # bump when shared verifier semantics change
 _CI95_METHOD = "repeat-means-student-t"
@@ -161,6 +161,25 @@ def host_facts() -> dict:
         pass
     facts["accelerator"] = NPUProber.detect_hint()
     return facts
+
+
+def cli_provenance(backend: str) -> "dict | None":
+    """Version of the CLI executable a run will actually launch, captured
+    before warmup so run metadata can separate a host upgrade from a model
+    change. Only the pi backend has a host version to record today; other
+    CLI backends return None. Resolution mirrors the child process: the
+    first `pi` on the inherited PATH."""
+    if backend != "pi":
+        return None
+    binary = shutil.which("pi")
+    version = None
+    if binary:
+        try:
+            out = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=30)
+            version = out.stdout.strip() or None
+        except (OSError, subprocess.TimeoutExpired):
+            version = None
+    return {"binary": binary, "version": version}
 
 
 # ---------------------------------------------------------------------------
@@ -3520,6 +3539,10 @@ def run_suite(cfg: RunConfig, out_dir: str, log: Callable[[str], None] = print) 
 
     endpoint_preflight(cfg, log)
     backend = build_backend(cfg)
+    cli = cli_provenance(cfg.backend)
+    if cli is not None:
+        log(f"[llmbench] pi host: {cli['binary'] or 'pi not on PATH'}"
+            f" version {cli['version'] or 'unknown'}")
     tasks, skipped, too_large = selected_tasks(cfg)
     if skipped:
         log(f"[llmbench] {skipped} task(s) skipped (backend '{cfg.backend}' not supported)")
@@ -3614,6 +3637,8 @@ def run_suite(cfg: RunConfig, out_dir: str, log: Callable[[str], None] = print) 
         "tasks": [],
         "totals": {},
     }
+    if cli is not None:
+        run["host"]["pi"] = cli
 
     if cfg.warmup:
         log("[llmbench] warmup (unscored) ...")
@@ -3994,6 +4019,10 @@ def render_report_md(run: dict) -> str:
     L.append(f"- workload fingerprint: `{workload['fingerprint']}`"
              f" · scoring revision: {workload['scoring_revision']}"
              if workload else "- workload fingerprint: unavailable (legacy run)")
+    pi_host = (run.get("host") or {}).get("pi")
+    if pi_host:
+        L.append(f"- pi host: version `{pi_host.get('version') or 'unknown'}`"
+                 + (f" · `{pi_host['binary']}`" if pi_host.get("binary") else ""))
     if cfg.get("context_tokens"):
         L.append(f"- declared context window: {cfg['context_tokens']:,} tokens"
                  + (f"  ·  screened out for size: "
@@ -4300,6 +4329,22 @@ def comparison_warnings(runs: list[tuple[str, dict]]) -> list[str]:
         if not (run.get("workload") or {}).get("fingerprint"):
             warnings.append(f"run {index} ({label}): workload fingerprints unavailable; "
                             "task definitions/scoring cannot be verified")
+
+    def pi_version(run: dict) -> "str | None":
+        return ((run.get("host") or {}).get("pi") or {}).get("version")
+
+    recorded = [(index, label, pi_version(run))
+                for index, (label, run) in enumerate(runs, 1)
+                if run.get("config", {}).get("backend") == "pi"]
+    missing = [f"run {i} ({lab})" for i, lab, v in recorded if v is None]
+    if missing:
+        warnings.append("pi host version data missing for " + ", ".join(missing)
+                        + "; a Pi upgrade cannot be separated from a model change")
+    versions = {v for _, _, v in recorded if v is not None}
+    if len(versions) > 1:
+        detail = ", ".join(f"run {i} ({lab}): {v}" for i, lab, v in recorded if v is not None)
+        warnings.append(f"pi host version differs between runs ({detail}); "
+                        "results may reflect the host upgrade, not the model")
 
     def ids(run: dict) -> set[str]:
         return {r.get("task_id") or r["id"].split("#r", 1)[0] for r in run["tasks"]}
