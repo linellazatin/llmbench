@@ -240,13 +240,26 @@ class WorkloadTests(unittest.TestCase):
         self.assertIsNone(L.cli_provenance("codex"))
         with patch.object(L.shutil, "which", return_value="/bin/pi"), \
                 patch.object(L.subprocess, "run") as run:
-            run.return_value = SimpleNamespace(stdout="1.12.0\n")
+            run.return_value = SimpleNamespace(returncode=0, stdout="1.12.0\n")
             self.assertEqual(L.cli_provenance("pi"), {"binary": "/bin/pi", "version": "1.12.0"})
         with patch.object(L.shutil, "which", return_value=None):
             self.assertEqual(L.cli_provenance("pi"), {"binary": None, "version": None})
         with patch.object(L.shutil, "which", return_value="/bin/pi"), \
                 patch.object(L.subprocess, "run", side_effect=OSError("boom")):
             self.assertEqual(L.cli_provenance("pi"), {"binary": "/bin/pi", "version": None})
+
+    def test_cli_provenance_leaves_failed_or_unreadable_versions_unknown(self):
+        with patch.object(L.shutil, "which", return_value="/bin/pi"), \
+                patch.object(L.subprocess, "run") as run:
+            for status, stdout in ((1, "1.12.0\n"), (0, "error: no version\n"), (0, "")):
+                with self.subTest(status=status, stdout=stdout):
+                    run.return_value = SimpleNamespace(returncode=status, stdout=stdout)
+                    self.assertEqual(L.cli_provenance("pi"), {"binary": "/bin/pi", "version": None})
+            for error in (UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid byte"),
+                          L.subprocess.TimeoutExpired(["pi", "--version"], 30)):
+                with self.subTest(error=error):
+                    run.side_effect = error
+                    self.assertEqual(L.cli_provenance("pi"), {"binary": "/bin/pi", "version": None})
 
     def test_compare_warns_on_changed_or_missing_pi_host_version(self):
         def pi_run(version):

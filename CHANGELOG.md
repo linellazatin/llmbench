@@ -8,6 +8,7 @@
   - **autumn-valley**: interactive 3D diorama titled "Autumn Valley Railway" in a single html file using `three.js`
   - **copperline**: playable, zero-dependency, deterministic factory-logistics and power-grid simulation game
 - The pi backend now records the resolved pi executable and its `--version` before warmup in `run.json` (`host.pi`) and `report.md`; `compare` warns when the pi host version is missing or differs between runs, so a Pi upgrade can be told apart from a model change without touching workload fingerprints
+- A failed, unreadable, or invalid Pi version probe leaves the recorded version unknown without aborting the benchmark
 
 ## 0.5.0
 

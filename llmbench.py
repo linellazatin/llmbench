@@ -175,10 +175,12 @@ def cli_provenance(backend: str) -> "dict | None":
     version = None
     if binary:
         try:
-            out = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=30)
-            version = out.stdout.strip() or None
-        except (OSError, subprocess.TimeoutExpired):
-            version = None
+            out = subprocess.run([binary, "--version"], capture_output=True, encoding="utf-8", timeout=30)
+            reported = out.stdout.strip()
+            if out.returncode == 0 and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[\w.-]+)?(?:\+[\w.-]+)?", reported, re.ASCII):
+                version = reported
+        except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError):
+            pass
     return {"binary": binary, "version": version}
 
 
