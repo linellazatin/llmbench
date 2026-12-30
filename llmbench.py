@@ -20,9 +20,11 @@ from __future__ import annotations
 
 import argparse
 import ast
+import csv
 import fcntl
 import hashlib
 import http.client
+import io
 import json
 import math
 import operator
@@ -46,7 +48,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-VERSION = "0.5.1"
+VERSION = "0.6.0"
 SCHEMA = 1
 SCORING_REVISION = 1  # bump when shared verifier semantics change
 _CI95_METHOD = "repeat-means-student-t"
@@ -159,7 +161,10 @@ def host_facts() -> dict:
                     break
     except OSError:
         pass
-    facts["accelerator"] = NPUProber.detect_hint()
+    telemetry = NPUProber.detect_hint()
+    facts["telemetry"] = telemetry
+    # legacy name for existing consumers; report.md labels this as telemetry
+    facts["accelerator"] = telemetry
     return facts
 
 
@@ -194,24 +199,257 @@ NPU_CHIP_RE = re.compile(
 NPU_DEV_RE = re.compile(
     r"^\|\s*(\d+)\s+\S+\s+\|\s*(\S+)\s+\|\s*([\d.]+)\s+(-?\d+)\s+"
 )
+BDF_RE = re.compile(r"^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$", re.I)
+ROCM_TEMP_HEADERS = {
+    "Temperature (Sensor edge) (C)": ("edge", "temp_edge_c"),
+    "Temperature (Sensor junction) (C)": ("junction", "temp_junction_c"),
+    "Temperature (Sensor memory) (C)": ("mem", "temp_mem_c"),
+}
+CPU_HWMON_DRIVERS = {"k10temp"}
+
+
+def _sensor_number(raw: Any, *, minimum: float = 0.0,
+                   maximum: Optional[float] = None) -> tuple[Optional[float], bool]:
+    """Parse one optional sensor field. False means absent/N/A; True means malformed."""
+    if raw is None:
+        return None, False
+    text = str(raw).strip()
+    if not text or text.upper() in ("N/A", "NA"):
+        return None, False
+    try:
+        value = float(text)
+    except ValueError:
+        return None, True
+    if not math.isfinite(value) or value < minimum:
+        return None, True
+    if maximum is not None and value > maximum:
+        return None, True
+    return value, False
+
+
+def _read_sysfs_value(path: Path, divisor: float = 1.0) -> Optional[float]:
+    try:
+        value = float(path.read_text().strip())
+    except (OSError, ValueError):
+        return None
+    return value / divisor if math.isfinite(value) else None
+
+
+def parse_rocm_csv(text: str) -> tuple[list[dict], list[str]]:
+    """Normalize verified rocm-smi CSV output by header name.
+
+    Returns (chips, bounded warnings). Raises ValueError for unsupported or
+    empty producer frames. N/A/blank sensors become None; never zero.
+    """
+    warnings: list[str] = []
+
+    def warn(message: str) -> None:
+        if len(warnings) < 16 and message not in warnings:
+            warnings.append(message)
+
+    reader = csv.DictReader(io.StringIO((text or "").lstrip("\ufeff")))
+    fields = reader.fieldnames or []
+    required = {"device", "GPU use (%)", "VRAM Total Memory (B)",
+                "VRAM Total Used Memory (B)"}
+    if not required.issubset(fields):
+        raise ValueError("unsupported rocm-smi CSV headers")
+    if len(fields) != len(set(fields)):
+        raise ValueError("ambiguous duplicate rocm-smi CSV headers")
+    has_bus = "PCI Bus" in fields
+    has_temps = {header: spec for header, spec in ROCM_TEMP_HEADERS.items()
+                 if header in fields}
+    chips: list[dict] = []
+    seen: set[str] = set()
+    for line_no, row in enumerate(reader, start=2):
+        if None in row:
+            warn(f"line {line_no}: extra CSV columns ignored")
+        device = (row.get("device") or "").strip()
+        if not device:
+            continue
+        if not re.fullmatch(r"(?:card)?\d+", device, re.I):
+            warn(f"line {line_no}: unsupported device id {device!r}")
+            continue
+        pci = ""
+        if has_bus:
+            pci = (row.get("PCI Bus") or "").strip().lower()
+            if pci and not BDF_RE.fullmatch(pci):
+                warn(f"{device}: invalid PCI Bus {pci!r}")
+                continue
+        identity = pci or f"rocm-smi:{device}"
+        if identity in seen:
+            warn(f"duplicate device row {identity}; later row ignored")
+            continue
+        seen.add(identity)
+        util, bad = _sensor_number(row.get("GPU use (%)"), minimum=0, maximum=100)
+        if bad:
+            warn(f"{identity}: invalid utilization excluded")
+        total, bad = _sensor_number(row.get("VRAM Total Memory (B)"))
+        if bad:
+            warn(f"{identity}: invalid total VRAM excluded")
+        used, bad = _sensor_number(row.get("VRAM Total Used Memory (B)"))
+        if bad:
+            warn(f"{identity}: invalid used VRAM excluded")
+        if used is not None and total is not None and used > total:
+            warn(f"{identity}: used VRAM exceeds total; used value excluded")
+            used = None
+        flat_temps: dict[str, Optional[float]] = {
+            "temp_edge_c": None, "temp_junction_c": None, "temp_mem_c": None,
+        }
+        temps: dict[str, float] = {}
+        for header, (label, flat_key) in has_temps.items():
+            value, bad = _sensor_number(row.get(header))
+            if bad:
+                warn(f"{identity}: invalid {label} temperature excluded")
+            flat_temps[flat_key] = value
+            if value is not None:
+                temps[label] = value
+        chips.append({
+            "chip": identity,
+            "pci_addr": pci or None,
+            "kind": "gpu",
+            "vendor": "amd",
+            "collector": "rocm_smi",
+            "core_pct": util,
+            "mem_used_mb": None if used is None else used / 2**20,
+            "mem_total_mb": None if total is None else total / 2**20,
+            **flat_temps,
+            "temperatures_c": temps,
+            "temp_c": flat_temps["temp_edge_c"],
+        })
+    if not chips:
+        raise ValueError("no valid rocm-smi device rows")
+    return chips, warnings
 
 
 class NPUProber:
-    """Detects and samples the accelerator (NPU/GPU).
+    """Detects and samples accelerators and host CPU thermal sensors.
 
-    Backends, in detection order:
-      nvidia  : nvidia-smi (fast, machine-readable)
-      rocm    : rocm-smi (best effort)
-      npu     : docker exec <container> npu-smi info (slow ~1.7s/call)
+    Local accelerator backends, in detection order:
+      amdgpu_sysfs : Linux amdgpu PCI sysfs/hwmon (no external binary)
+      nvidia       : nvidia-smi
+      rocm         : rocm-smi fallback
+      npu          : docker exec <container> npu-smi info
     """
 
-    def __init__(self, container: Optional[str] = None):
+    def __init__(self, container: Optional[str] = None, sysfs_root: str = "/sys"):
         self.backend: Optional[str] = None
         self.container: Optional[str] = container
+        self.sysfs_root = Path(sysfs_root)
         self._err: Optional[str] = None
+        self._warnings: list[str] = []
+        self._amd_devices: list[dict] = []
+        self._cpu_sensors: list[tuple[str, Path]] = []
+        self.cpu_thermal_source: Optional[str] = None
+        self.cpu_thermal_error: Optional[str] = None
+        self._discover_cpu_thermal()
         self._detect()
 
+    def _discover_cpu_thermal(self) -> None:
+        hwmon_root = self.sysfs_root / "class/hwmon"
+        if not hwmon_root.is_dir():
+            self.cpu_thermal_error = "no /sys/class/hwmon directory"
+            return
+        for hw in sorted(hwmon_root.iterdir()):
+            try:
+                name = (hw / "name").read_text().strip()
+            except OSError:
+                continue
+            if name not in CPU_HWMON_DRIVERS:
+                continue
+            sensors: list[tuple[str, Path]] = []
+            for inp in sorted(hw.glob("temp*_input")):
+                base = inp.name[:-6]
+                label_path = hw / f"{base}_label"
+                try:
+                    label = label_path.read_text().strip()
+                except OSError:
+                    label = base
+                if label:
+                    sensors.append((label, inp))
+            if sensors:
+                self._cpu_sensors = sensors
+                self.cpu_thermal_source = f"hwmon:{name}"
+                self.cpu_thermal_error = None
+                return
+        self.cpu_thermal_error = "no verified CPU hwmon temperature sensor found"
+
+    def read_cpu_temperatures(self) -> Optional[dict]:
+        if not self._cpu_sensors:
+            return None
+        sensors: dict[str, float] = {}
+        for label, path in self._cpu_sensors:
+            value = _read_sysfs_value(path, 1000.0)
+            if value is not None:
+                sensors[label] = round(value, 3)
+        if not sensors:
+            return None
+        return {"source": self.cpu_thermal_source, "sensors": sensors}
+
+    def _discover_amd_gpus(self) -> list[dict]:
+        devices_root = self.sysfs_root / "bus/pci/devices"
+        if not devices_root.is_dir():
+            return []
+        out: list[dict] = []
+        for dev in sorted(devices_root.iterdir()):
+            if not BDF_RE.fullmatch(dev.name.lower()):
+                continue
+            try:
+                if os.path.basename(os.path.realpath(dev / "driver")) != "amdgpu":
+                    continue
+            except OSError:
+                continue
+            vendor_path = dev / "vendor"
+            if vendor_path.exists():
+                try:
+                    if vendor_path.read_text().strip().lower() not in ("0x1002", "1002"):
+                        continue
+                except OSError:
+                    continue
+            device_id = None
+            try:
+                device_id = (dev / "device").read_text().strip().lower() or None
+            except OSError:
+                pass
+            if not all((dev / f).is_file() and os.access(dev / f, os.R_OK) for f in (
+                    "gpu_busy_percent", "mem_info_vram_used", "mem_info_vram_total")):
+                continue
+            temps: dict[str, Path] = {}
+            hwmon_root = dev / "hwmon"
+            if hwmon_root.is_dir():
+                for hw in sorted(hwmon_root.glob("hwmon*")):
+                    for inp in sorted(hw.glob("temp*_input")):
+                        base = inp.name[:-6]
+                        try:
+                            label = (hw / f"{base}_label").read_text().strip().lower()
+                        except OSError:
+                            label = base.lower()
+                        if label:
+                            temps[label] = inp
+            power_path = None
+            for name in ("power1_average", "power1_input"):
+                for hw in sorted(hwmon_root.glob("hwmon*")):
+                    candidate = hw / name
+                    if candidate.is_file() and os.access(candidate, os.R_OK):
+                        power_path = candidate
+                        break
+                if power_path is not None:
+                    break
+            out.append({
+                "bdf": dev.name.lower(),
+                "dev": dev,
+                "device_id": device_id,
+                "temps": temps,
+                "power_path": power_path,
+                "power_source": power_path.name if power_path is not None else None,
+                "mem_busy_path": dev / "mem_busy_percent",
+            })
+        return out
+
     def _detect(self) -> None:
+        self._amd_devices = self._discover_amd_gpus()
+        if self._amd_devices:
+            self.backend = "amdgpu_sysfs"
+            return
         if shutil.which("nvidia-smi"):
             self.backend = "nvidia"
             return
@@ -234,7 +472,7 @@ class NPUProber:
                         return
                 except Exception:
                     continue
-        self._err = "no accelerator sampler found (tried nvidia-smi, rocm-smi, docker npu-smi)"
+        self._err = "no accelerator sampler found (tried amdgpu sysfs, nvidia-smi, rocm-smi, docker npu-smi)"
 
     @staticmethod
     def detect_hint() -> str:
@@ -243,9 +481,88 @@ class NPUProber:
             return f"{p.backend} ({p.container})" if p.container else p.backend
         return "none"
 
+    def _probe_amd_sysfs(self) -> Optional[list[dict]]:
+        chips: list[dict] = []
+        warnings: list[str] = []
+        for device in self._amd_devices:
+            dev = device["dev"]
+            bdf = device["bdf"]
+            util = _read_sysfs_value(dev / "gpu_busy_percent")
+            if util is None or util > 100:
+                if util is not None:
+                    warnings.append(f"{bdf}: invalid utilization excluded")
+                util = None
+            used = _read_sysfs_value(dev / "mem_info_vram_used")
+            total = _read_sysfs_value(dev / "mem_info_vram_total")
+            if used is not None and total is not None and used > total:
+                warnings.append(f"{bdf}: used VRAM exceeds total; used value excluded")
+                used = None
+            if util is None and used is None and total is None:
+                warnings.append(f"{bdf}: no readable baseline telemetry; device skipped")
+                continue
+            temps: dict[str, float] = {}
+            for label, path in sorted(device["temps"].items()):
+                value = _read_sysfs_value(path, 1000.0)
+                if value is not None:
+                    temps[label] = round(value, 3)
+            power_w = None
+            power_source = None
+            if device["power_path"] is not None:
+                value = _read_sysfs_value(device["power_path"], 1_000_000.0)
+                if value is not None:
+                    power_w = round(value, 3)
+                    power_source = device["power_source"]
+            mem_busy = None
+            if device["mem_busy_path"].is_file():
+                mem_busy = _read_sysfs_value(device["mem_busy_path"])
+                if mem_busy is not None and mem_busy > 100:
+                    mem_busy = None
+            chip = {
+                "chip": bdf,
+                "pci_addr": bdf,
+                "kind": "gpu",
+                "vendor": "amd",
+                "device_id": device.get("device_id"),
+                "collector": "amdgpu_sysfs",
+                "core_pct": util,
+                "mem_used_mb": None if used is None else used / 2**20,
+                "mem_total_mb": None if total is None else total / 2**20,
+                "power_w": power_w,
+                "power_source": power_source,
+                "temp_c": temps.get("edge"),
+                "temp_edge_c": temps.get("edge"),
+                "temp_junction_c": temps.get("junction"),
+                "temp_mem_c": temps.get("mem"),
+                "temperatures_c": temps,
+            }
+            if mem_busy is not None:
+                chip["mem_busy_pct"] = mem_busy
+            chips.append(chip)
+        self._warnings = warnings[:16]
+        if not chips:
+            raise RuntimeError("no readable amdgpu sysfs devices")
+        return chips
+
+    def _probe_rocm(self) -> list[dict]:
+        proc = subprocess.run(
+            ["rocm-smi", "--showbus", "--showuse", "--showmeminfo", "vram",
+             "--showtemp", "--csv"],
+            capture_output=True, text=True, timeout=10, check=False)
+        if proc.returncode != 0:
+            detail = " ".join((proc.stderr or "").strip().split())[:200]
+            raise RuntimeError(f"rocm-smi exit {proc.returncode}"
+                               + (f": {detail}" if detail else ""))
+        chips, warnings = parse_rocm_csv(proc.stdout)
+        self._warnings = warnings
+        return chips
+
     def probe(self) -> Optional[list[dict]]:
         """Return list of per-chip dicts or None on failure. Slow on NPU."""
+        self._err = None
+        self._warnings = []
         try:
+            if self.backend == "amdgpu_sysfs":
+                return self._probe_amd_sysfs()
             if self.backend == "nvidia":
                 out = subprocess.run(
                     ["nvidia-smi",
@@ -257,6 +574,9 @@ class NPUProber:
                     idx, util, used, total = (x.strip() for x in line.split(","))
                     chips.append({"chip": int(idx), "core_pct": float(util),
                                   "mem_used_mb": float(used), "mem_total_mb": float(total)})
+                if not chips:
+                    self._err = "nvidia-smi returned no devices"
+                    return None
                 return chips
             if self.backend == "npu":
                 out = subprocess.run(
@@ -281,6 +601,7 @@ class NPUProber:
                         d = dev_by_npu.get(npu, {})
                         chips.append({
                             "chip": npu,
+                            "kind": "npu",
                             "core_pct": float(m.group(2)),
                             "mem_used_mb": float(m.group(3)),
                             "mem_total_mb": float(m.group(4)),
@@ -288,12 +609,12 @@ class NPUProber:
                             "temp_c": d.get("temp_c"),
                             "health": d.get("health"),
                         })
-                return chips or None
+                if not chips:
+                    self._err = "npu-smi returned no devices"
+                    return None
+                return chips
             if self.backend == "rocm":
-                out = subprocess.run(
-                    ["rocm-smi", "--showuse", "--showmeminfo", "vram", "--csv"],
-                    capture_output=True, text=True, timeout=10, check=False).stdout
-                return self._parse_rocm(out)
+                return self._probe_rocm()
         except Exception as e:  # noqa: BLE001
             self._err = f"{type(e).__name__}: {e}"
             return None
@@ -302,15 +623,9 @@ class NPUProber:
     @staticmethod
     def _parse_rocm(out: str) -> Optional[list[dict]]:
         try:
-            chips = []
-            for line in out.strip().splitlines():
-                parts = [p.strip() for p in line.split(",")]
-                if len(parts) >= 4 and parts[0].isdigit():
-                    chips.append({"chip": int(parts[0]), "core_pct": float(parts[1] or 0),
-                                  "mem_used_mb": float(parts[2] or 0),
-                                  "mem_total_mb": float(parts[3] or 0)})
-            return chips or None
-        except Exception:  # noqa: BLE001
+            chips, _ = parse_rocm_csv(out)
+            return chips
+        except (ValueError, TypeError):
             return None
 
 
@@ -428,9 +743,15 @@ class ResourceSampler:
         self.samples: list[dict] = []
         self._stop = threading.Event()
         self._latest_npu: Optional[list[dict]] = None
+        self._latest_npu_at: Optional[float] = None
         self._tree: Optional[_ProcTree] = None
         self._sys_last: Optional[tuple[int, int]] = None
         self._threads: list[threading.Thread] = []
+        self.errors: list[str] = []
+        self.warnings: list[str] = []
+        self.gpu_snapshots = 0
+        self.last_gpu_success_at: Optional[str] = None
+        self._stale_warned = False
 
     def set_root(self, pid: int) -> None:
         """Attach the CLI process tree to sample (called right after spawn)."""
@@ -442,6 +763,16 @@ class ResourceSampler:
             reading = self.prober.probe()
             if reading is not None:
                 self._latest_npu = reading
+                self._latest_npu_at = time.monotonic()
+                self.gpu_snapshots += 1
+                self.last_gpu_success_at = now_iso()
+                for warning in getattr(self.prober, "_warnings", None) or []:
+                    if warning not in self.warnings and len(self.warnings) < 16:
+                        self.warnings.append(warning)
+            else:
+                err = getattr(self.prober, "_err", None)
+                if err and err not in self.errors and len(self.errors) < 16:
+                    self.errors.append(err)
             self._stop.wait(max(0.5, self.interval * 0.6))
 
     # -- system CPU ----------------------------------------------------------
@@ -466,6 +797,32 @@ class ResourceSampler:
             return None
         return 100.0 * (dtotal - didle) / dtotal
 
+    def _fresh_gpu(self) -> Optional[list[dict]]:
+        if self._latest_npu is None:
+            return None
+        if self._latest_npu_at is None:
+            return None
+        bound = max(5.0, self.interval * 3.0)
+        if time.monotonic() - self._latest_npu_at > bound:
+            if not self._stale_warned and len(self.warnings) < 16:
+                self.warnings.append(
+                    f"GPU telemetry older than {bound:g}s; stale snapshot not attached")
+                self._stale_warned = True
+            return None
+        return self._latest_npu
+
+    def _cpu_temperatures(self) -> Optional[dict]:
+        reader = getattr(self.prober, "read_cpu_temperatures", None)
+        if not callable(reader):
+            return None
+        try:
+            return reader()
+        except Exception as e:  # noqa: BLE001 — telemetry must not break sampling
+            msg = f"CPU temperature reader: {type(e).__name__}: {e}"
+            if msg not in self.errors and len(self.errors) < 16:
+                self.errors.append(msg)
+            return None
+
     # -- main loop -------------------------------------------------------------
     def _sample_once(self) -> Optional[dict]:
         mem = read_meminfo()
@@ -473,7 +830,8 @@ class ResourceSampler:
             return None
         s: dict[str, Any] = {
             "ts": time.time(),
-            "npu": self._latest_npu,
+            "npu": self._fresh_gpu(),
+            "cpu_temperatures_c": self._cpu_temperatures(),
             "ram_used_gb": mem.get("ram_used_gb"),
             "ram_total_gb": mem.get("ram_total_gb"),
             "page_cache_gb": mem.get("page_cache_gb"),
@@ -522,6 +880,15 @@ def lgt_address(value: str) -> str:
     if not match or not 1 <= int(match.group(1)) <= 65535:
         raise argparse.ArgumentTypeError("expected wrapper host:port")
     return value
+
+
+def serving_backend(value: str) -> str:
+    """Normalize an explicit model-server backend token."""
+    normalized = value.strip().lower()
+    if not re.fullmatch(r"[a-z0-9][a-z0-9._+-]{0,31}", normalized):
+        raise argparse.ArgumentTypeError(
+            "expected a short lowercase token such as vulkan, hip, cuda, metal, cpu")
+    return normalized
 
 
 class RemoteResourceSampler(ResourceSampler):
@@ -618,38 +985,105 @@ class RemoteResourceSampler(ResourceSampler):
         self._threads.append(th)
 
 
+def _chip_sort_key(value: Any) -> tuple[int, Any]:
+    if isinstance(value, (int, float)):
+        return (0, value)
+    return (1, str(value))
+
+
+def _temperature_sensor_stats(values: list[float]) -> dict:
+    d = stats(values)
+    if d:
+        d["sample_count"] = len(values)
+    return d
+
+
 def aggregate_resources(samples: list[dict], accelerator: str = "none") -> dict:
-    """Reduce raw samples to mean/peak aggregates (GB, %, MB)."""
+    """Reduce raw samples to mean/peak aggregates (GB, %, MB, °C)."""
     if not samples:
         return {"sample_count": 0}
-    npu_by_chip: dict[int, dict] = {}
+    npu_by_chip: dict[Any, dict] = {}
+    chip_info: dict[Any, dict] = {}
     for s in samples:
         for chip in s.get("npu") or []:
-            d = npu_by_chip.setdefault(
-                chip["chip"], {"core_pct": [], "mem_used_mb": [],
-                               "power_w": [], "temp_c": []})
+            chip_id = chip.get("chip")
+            d = npu_by_chip.setdefault(chip_id, {
+                "core_pct": [], "mem_used_mb": [], "mem_total_mb": [],
+                "power_w": [], "temp_c": [], "temperatures": {},
+            })
+            info = chip_info.setdefault(chip_id, {})
+            for key in ("kind", "pci_addr", "vendor", "device_id", "collector", "power_source"):
+                if chip.get(key) is not None and key not in info:
+                    info[key] = chip[key]
             if chip.get("core_pct") is not None:
                 d["core_pct"].append(chip["core_pct"])
             if chip.get("mem_used_mb") is not None:
                 d["mem_used_mb"].append(chip["mem_used_mb"])
+            if chip.get("mem_total_mb") is not None:
+                d["mem_total_mb"].append(chip["mem_total_mb"])
             if chip.get("power_w") is not None:
                 d["power_w"].append(chip["power_w"])
-            if chip.get("temp_c") is not None:
-                d["temp_c"].append(chip["temp_c"])
+            temps = chip.get("temperatures_c") or {}
+            if isinstance(temps, dict) and temps:
+                for label, value in temps.items():
+                    if value is not None:
+                        d["temperatures"].setdefault(str(label), []).append(value)
+            else:
+                for label, key in (("edge", "temp_edge_c"),
+                                   ("junction", "temp_junction_c"),
+                                   ("mem", "temp_mem_c")):
+                    if chip.get(key) is not None:
+                        d["temperatures"].setdefault(label, []).append(chip[key])
+            temp_c = chip.get("temp_c")
+            if temp_c is None:
+                temp_c = (temps.get("edge") if isinstance(temps, dict) else None)
+            if temp_c is None:
+                temp_c = chip.get("temp_edge_c")
+            if temp_c is not None:
+                d["temp_c"].append(temp_c)
     chips_out = []
-    for chip_id in sorted(npu_by_chip):
+    for chip_id in sorted(npu_by_chip, key=_chip_sort_key):
         d = npu_by_chip[chip_id]
-        chips_out.append({
+        temps_out = {label: _temperature_sensor_stats(vals)
+                     for label, vals in sorted(d["temperatures"].items()) if vals}
+        chip_out: dict[str, Any] = {
             "chip": chip_id,
+            **chip_info.get(chip_id, {}),
             "core_pct": stats(d["core_pct"]),
             "mem_used_gb": {k: gb(v) for k, v in stats(d["mem_used_mb"]).items()},
             "power_w": stats(d["power_w"]),
             "temp_c": stats(d["temp_c"]),
+            "temperatures_c": temps_out,
+            "sample_count": max(len(d["core_pct"]), len(d["mem_used_mb"]),
+                                len(d["temp_c"])),
             "sample_counts": {"core_pct": len(d["core_pct"]),
                               "mem_used_gb": len(d["mem_used_mb"]),
                               "power_w": len(d["power_w"]),
                               "temp_c": len(d["temp_c"])},
-        })
+        }
+        if d["mem_total_mb"]:
+            chip_out["mem_total_gb"] = gb(max(d["mem_total_mb"]))
+        chips_out.append(chip_out)
+
+    cpu_sources: set[str] = set()
+    cpu_series: dict[str, list[float]] = {}
+    for s in samples:
+        cpu = s.get("cpu_temperatures_c")
+        if not isinstance(cpu, dict):
+            continue
+        if cpu.get("source"):
+            cpu_sources.add(str(cpu["source"]))
+        for label, value in (cpu.get("sensors") or {}).items():
+            if isinstance(value, (int, float)) and math.isfinite(value):
+                cpu_series.setdefault(str(label), []).append(float(value))
+    cpu_temps = None
+    if cpu_series:
+        cpu_temps = {
+            "source": ", ".join(sorted(cpu_sources)) or None,
+            "sensors": {label: _temperature_sensor_stats(vals)
+                        for label, vals in sorted(cpu_series.items()) if vals},
+        }
+
     agg = {
         "sample_count": len(samples),
         "sample_counts": {key: sum(s.get(key) is not None for s in samples)
@@ -657,6 +1091,7 @@ def aggregate_resources(samples: list[dict], accelerator: str = "none") -> dict:
                                       "file_cache_gb", "swap_used_gb")},
         "accelerator": accelerator,
         "chips": chips_out or None,
+        "cpu_temperatures_c": cpu_temps,
         "sys_cpu_pct": stats([s.get("sys_cpu_pct") for s in samples]),
         "ram_used_gb": stats([s.get("ram_used_gb") for s in samples]),
         "ram_total_gb": (samples[0].get("ram_total_gb") if samples else None),
@@ -677,6 +1112,16 @@ def aggregate_run_resources(task_results: list[dict]) -> dict:
     """
     resources = [(r.get("resources") or {}) for r in task_results]
 
+    def merge_pairs(values: list[tuple[dict, int]]) -> tuple[dict, int]:
+        if not values:
+            return {}, 0
+        total = sum(n for _, n in values)
+        if total <= 0:
+            return {}, 0
+        return {"avg": round(sum(d["avg"] * n for d, n in values) / total, 3),
+                "min": min(d["min"] for d, _ in values),
+                "peak": max(d["peak"] for d, _ in values)}, total
+
     def merge(entries: list[tuple[dict, int]], key: str) -> dict:
         values = []
         for entry, fallback_count in entries:
@@ -684,29 +1129,156 @@ def aggregate_run_resources(task_results: list[dict]) -> dict:
             count = entry.get("sample_counts", {}).get(key, fallback_count)
             if d.get("avg") is not None and count > 0:
                 values.append((d, count))
-        if not values:
-            return {}
-        return {"avg": round(sum(d["avg"] * n for d, n in values)
-                             / sum(n for _, n in values), 3),
-                "min": min(d["min"] for d, _ in values),
-                "peak": max(d["peak"] for d, _ in values)}
+        return merge_pairs(values)[0]
 
-    by_chip: dict[int, list[tuple[dict, int]]] = {}
+    by_chip: dict[Any, list[tuple[dict, int]]] = {}
     for res in resources:
         for chip in res.get("chips") or []:
             by_chip.setdefault(chip["chip"], []).append(
                 (chip, res.get("sample_count", 1)))
-    chips = [{"chip": chip_id, **{key: merge(entries, key)
-              for key in ("core_pct", "mem_used_gb", "power_w", "temp_c")}}
-             for chip_id, entries in sorted(by_chip.items())]
+    chips = []
+    for chip_id in sorted(by_chip, key=_chip_sort_key):
+        entries = by_chip[chip_id]
+        chip_out: dict[str, Any] = {
+            "chip": chip_id,
+            **{key: merge(entries, key)
+               for key in ("core_pct", "mem_used_gb", "power_w", "temp_c")},
+        }
+        counts = {}
+        for key in ("core_pct", "mem_used_gb", "power_w", "temp_c"):
+            counts[key] = sum(
+                int((entry.get("sample_counts") or {}).get(key, fallback_count) or 0)
+                for entry, fallback_count in entries if entry.get(key))
+        chip_out["sample_counts"] = counts
+        for meta in ("kind", "pci_addr", "vendor", "device_id", "collector", "power_source"):
+            for entry, _ in entries:
+                if entry.get(meta) is not None:
+                    chip_out[meta] = entry[meta]
+                    break
+        totals = [entry.get("mem_total_gb") for entry, _ in entries
+                  if entry.get("mem_total_gb") is not None]
+        if totals:
+            chip_out["mem_total_gb"] = max(totals)
+        labels: set[str] = set()
+        for entry, _ in entries:
+            labels.update((entry.get("temperatures_c") or {}).keys())
+        temps = {}
+        for label in sorted(labels):
+            values = []
+            for entry, fallback_count in entries:
+                d = (entry.get("temperatures_c") or {}).get(label) or {}
+                count = d.get("sample_count")
+                if not isinstance(count, (int, float)) or count <= 0:
+                    count = (entry.get("sample_counts") or {}).get("temp_c", fallback_count)
+                if d.get("avg") is not None and count > 0:
+                    values.append((d, int(count)))
+            merged, count = merge_pairs(values)
+            if merged:
+                merged["sample_count"] = count
+                temps[label] = merged
+        if not temps and chip_out.get("temp_c"):
+            count = counts.get("temp_c") or sum(fallback for _, fallback in entries)
+            legacy = dict(chip_out["temp_c"])
+            legacy["sample_count"] = count
+            temps["temp"] = legacy
+        chip_out["temperatures_c"] = temps
+        chips.append(chip_out)
+
+    cpu_sources: set[str] = set()
+    cpu_series: dict[str, list[tuple[dict, int]]] = {}
+    for res in resources:
+        cpu = res.get("cpu_temperatures_c")
+        if not isinstance(cpu, dict):
+            continue
+        if cpu.get("source"):
+            cpu_sources.add(str(cpu["source"]))
+        for label, d in (cpu.get("sensors") or {}).items():
+            if not isinstance(d, dict) or d.get("avg") is None:
+                continue
+            count = d.get("sample_count") or res.get("sample_count", 1)
+            if count > 0:
+                cpu_series.setdefault(str(label), []).append((d, int(count)))
+    cpu_temps = None
+    if cpu_series:
+        sensors = {}
+        for label in sorted(cpu_series):
+            merged, count = merge_pairs(cpu_series[label])
+            if merged:
+                merged["sample_count"] = count
+                sensors[label] = merged
+        if sensors:
+            cpu_temps = {"source": ", ".join(sorted(cpu_sources)) or None,
+                         "sensors": sensors}
+
     core = [c["core_pct"]["avg"] for c in chips if c["core_pct"]]
     hbm = [c["mem_used_gb"]["peak"] for c in chips if c["mem_used_gb"]]
     entries = [(res, res.get("sample_count", 1)) for res in resources]
     return {"chip_count": len(chips) or None, "chips": chips or None,
+            "cpu_temperatures_c": cpu_temps,
             "chip_core_pct_avg": round(statistics.fmean(core), 2) if core else None,
             "chip_hbm_used_peak_gb": max(hbm) if hbm else None,
             **{key: merge(entries, key) for key in (
                 "sys_cpu_pct", "ram_used_gb", "page_cache_gb", "file_cache_gb", "swap_used_gb")}}
+
+
+def _message_list(value: Any, limit: int = 16) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    out: list[str] = []
+    for item in value:
+        text = str(item)
+        if text and text not in out:
+            out.append(text)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _apply_resource_metadata(resources: dict, sampler: Any, prober: Any,
+                             remote: str, source: str) -> None:
+    """Attach explicit collector status, source, coverage and diagnostics."""
+    errors = _message_list(getattr(sampler, "errors", None))
+    warnings = _message_list(getattr(sampler, "warnings", None))
+    if prober is not None and getattr(prober, "backend", None):
+        err = getattr(prober, "_err", None)
+        if isinstance(err, str) and err and err not in errors:
+            errors.append(err)
+        for warning in _message_list(getattr(prober, "_warnings", None)):
+            if warning not in warnings and len(warnings) < 16:
+                warnings.append(warning)
+    if errors:
+        resources["error"] = "; ".join(errors[:16])
+    if warnings:
+        resources["warnings"] = warnings[:16]
+    resources.setdefault("source", source)
+    chips = resources.get("chips")
+    has_chips = bool(chips)
+    has_errors = bool(resources.get("error"))
+    backend = getattr(prober, "backend", None) if prober is not None else None
+    if has_chips and has_errors:
+        status = "partial"
+    elif has_chips:
+        status = "ok"
+    elif has_errors:
+        status = "unavailable"
+    elif remote:
+        status = "ok" if resources.get("sample_count", 0) else "unavailable"
+    elif backend:
+        status = "unavailable"
+    else:
+        status = "disabled"
+    resources["status"] = status
+    snapshots = getattr(sampler, "gpu_snapshots", None)
+    if isinstance(snapshots, int):
+        resources["gpu_snapshots"] = snapshots
+    last_success = getattr(sampler, "last_gpu_success_at", None)
+    if isinstance(last_success, str):
+        resources["last_gpu_success_at"] = last_success
+    resources["cpu_temperature_status"] = (
+        "ok" if resources.get("cpu_temperatures_c") else "unavailable")
+    cpu_err = getattr(prober, "cpu_thermal_error", None) if prober is not None else None
+    if isinstance(cpu_err, str) and cpu_err and resources["cpu_temperature_status"] != "ok":
+        resources["cpu_temperature_error"] = cpu_err
 
 
 # ---------------------------------------------------------------------------
@@ -3356,6 +3928,7 @@ class RunConfig:
     pi_thinking: str = ""  # --pi-thinking level; "" = pi/model default
     context_tokens: int = 0  # served window; 0 = unknown (no heavy-task gating)
     lgtserver: str = ""  # optional remote resource wrapper
+    serving_backend: Optional[str] = None  # explicit model-server backend; None = unset
 
     @property
     def out_id(self) -> str:
@@ -3575,6 +4148,7 @@ def run_suite(cfg: RunConfig, out_dir: str, log: Callable[[str], None] = print) 
             "repeat": cfg.repeat, "max_tokens": cfg.max_tokens,
             "temperature": cfg.temperature, "timeout_s": cfg.timeout,
             "context_tokens": cfg.context_tokens,
+            "serving_backend": cfg.serving_backend or None,
             "retries": cfg.retries, "concurrency": cfg.concurrency,
             "sample_interval_s": cfg.sample_interval, "warmup": cfg.warmup,
             "lgtserver": cfg.lgtserver or None,
@@ -3612,7 +4186,19 @@ def run_suite(cfg: RunConfig, out_dir: str, log: Callable[[str], None] = print) 
                        "engines with no streamed usage, or pi when the provider "
                        "reports no usage). completion_tokens includes reasoning tokens"),
             "resources": ("sampled at --sample-interval; chip stats are avg/min/peak/p50/p95; "
-                           "proc_cpu_pct/proc_rss_mb cover the CLI process tree on cli backends"),
+                           "mem_used_gb/mem_total_gb are GiB; temperatures_c maps each GPU "
+                           "sensor (edge/junction/mem) to avg/min/peak in °C with sample_count; "
+                           "cpu_temperatures_c maps verified CPU hwmon labels (for example "
+                           "k10temp Tctl/Tccd1) to the same °C stats; missing sensors are null/"
+                           "unavailable, never zero; proc_cpu_pct/proc_rss_mb cover the CLI "
+                           "process tree on cli backends"),
+            "telemetry": ("host.telemetry names the detected resource collector (for example "
+                          "amdgpu_sysfs, nvidia_smi, rocm, llamagputop); legacy host.accelerator "
+                          "is kept as a compatibility alias; report.md labels it telemetry:"),
+            "serving_backend": ("config.serving_backend is the optional explicit model-server "
+                                "execution backend from -sbe/--serving-backend or "
+                                "LLMBENCH_SERVING_BACKEND; unset by default, never inferred; "
+                                "report.md shows it only when set"),
             "status": ("pass/fail = a scored verdict; error = the task never produced a "
                        "verdict (transport, timeout, crash, endpoint rejection). When a "
                        "reply is required, reasoning without an answer is a fail and a "
@@ -3849,13 +4435,13 @@ def run_one_task(cfg: RunConfig, t: dict, backend: Any, prober: NPUProber,
 
     accelerator = ("llamagputop" if remote else
                    f"{prober.backend}" + (f" ({prober.container})" if prober.container else ""))
+    source = f"llamagputop {remote}" if remote else accelerator
     res["resources"] = aggregate_resources(sampler.samples, accelerator)
+    _apply_resource_metadata(res["resources"], sampler, prober, remote, source)
+    if res["resources"].get("error"):
+        log(f"[llmbench] {res['resources']['error']}")
     if remote:
         res["_remote_samples"] = sampler.samples
-        res["resources"]["source"] = f"llamagputop {remote}"
-        if sampler.errors:
-            res["resources"]["error"] = "; ".join(sampler.errors)
-            log(f"[llmbench] {res['resources']['error']}")
 
     # per-task artifacts
     task_dir = os.path.join(out_dir, "tasks")
@@ -4032,8 +4618,11 @@ def render_report_md(run: dict) -> str:
                                 for d in cfg["context_skipped"])
                     if cfg.get("context_skipped") else ""))
     h = run["host"]
+    telemetry = h.get('telemetry') or h.get('accelerator')
+    serving = cfg.get('serving_backend')
     L.append(f"- client host: {h.get('hostname')} · {h.get('arch')} · {h.get('cpu_cores')} cores "
-             f"· {h.get('ram_total_gb')} GB RAM · accel: {h.get('accelerator')}\n")
+             f"· {h.get('ram_total_gb')} GB RAM · telemetry: {telemetry}"
+             + (f" · serving backend: {serving}" if serving else "") + "\n")
 
     L.append("## Scorecard\n")
     L.append("| suite | tasks | passed | failed | errors | pass rate | content |")
@@ -4087,23 +4676,67 @@ def render_report_md(run: dict) -> str:
     L.append("## Resources (mean/peak over run)\n")
     if cfg.get("lgtserver"):
         L.append(f"Source: remote llamagputop `{cfg['lgtserver']}` (host-wide snapshots; power may cover only some meters).\n")
-        errors = sorted({t.get('resources', {}).get('error') for t in run['tasks'] if t.get('resources', {}).get('error')})
-        for error in errors:
-            L.append(f"Sampling warning: {error}\n")
+    else:
+        local_sources = sorted({t.get('resources', {}).get('source')
+                                for t in run['tasks']
+                                if t.get('resources', {}).get('source')})
+        if local_sources:
+            L.append(f"Source: local `{', '.join(local_sources)}` (host-wide snapshots).\n")
+    errors = sorted({t.get('resources', {}).get('error') for t in run['tasks']
+                     if t.get('resources', {}).get('error')})
+    for error in errors:
+        L.append(f"Sampling warning: {error}\n")
     rc = tot.get("resources_run") or {}
     if "chips" not in rc:  # re-rendering a pre-aggregation run.json
         rc = aggregate_run_resources(run["tasks"])
     L.append("| metric | value |")
     L.append("|---|---|")
     chips = rc.get("chips")
+
+    def fmt_sensor_temp(label: str, d: dict) -> str:
+        return (f"| {label} | avg {d.get('avg', '—')} °C · "
+                f"min {d.get('min', '—')} °C · peak {d.get('peak', '—')} °C "
+                f"(n={d.get('sample_count', '—')}) |")
+
     if chips:
         for c in chips:
-            L.append(f"| {'GPU' if cfg.get('lgtserver') else 'NPU'} {c['chip']} utilization % | "
-                     f"{c['core_pct'].get('avg', '—')} avg · {c['core_pct'].get('peak', '—')} peak |")
-            L.append(f"| {'GPU' if cfg.get('lgtserver') else 'NPU'} {c['chip']} memory used | "
-                     f"{c['mem_used_gb'].get('avg', '—')} GB avg · {c['mem_used_gb'].get('peak', '—')} GB peak |")
+            kind = c.get("kind")
+            if kind == "gpu" or (cfg.get("lgtserver") and not kind):
+                kind_label = "GPU"
+            elif kind == "npu":
+                kind_label = "NPU"
+            else:
+                kind_label = "Accelerator"
+            L.append(f"| {kind_label} {c['chip']} utilization % | "
+                     f"{c.get('core_pct', {}).get('avg', '—')} avg · "
+                     f"{c.get('core_pct', {}).get('peak', '—')} peak |")
+            L.append(f"| {kind_label} {c['chip']} memory used | "
+                     f"{c.get('mem_used_gb', {}).get('avg', '—')} GB avg · "
+                     f"{c.get('mem_used_gb', {}).get('peak', '—')} GB peak |")
+            if c.get("mem_total_gb") is not None:
+                L.append(f"| {kind_label} {c['chip']} memory total | "
+                         f"{c['mem_total_gb']} GB |")
             if c.get("power_w"):
-                L.append(f"| {'GPU' if cfg.get('lgtserver') else 'NPU'} {c['chip']} power | {c['power_w'].get('avg', '—')} W avg |")
+                L.append(f"| {kind_label} {c['chip']} power | {c['power_w'].get('avg', '—')} W avg |")
+            temps = c.get("temperatures_c") or {}
+            if not temps and c.get("temp_c"):
+                legacy = dict(c["temp_c"])
+                legacy["sample_count"] = (c.get("sample_counts") or {}).get("temp_c", '—')
+                temps = {"temp": legacy}
+            if temps:
+                for sensor, d in sorted(temps.items()):
+                    L.append(fmt_sensor_temp(f"{kind_label} {c['chip']} temp {sensor}", d))
+            else:
+                L.append(f"| {kind_label} {c['chip']} temp | unavailable |")
+    else:
+        L.append("| Accelerator telemetry | unavailable (no accelerator samples recorded) |")
+    cpu_temps = rc.get("cpu_temperatures_c") or {}
+    cpu_sensors = cpu_temps.get("sensors") if isinstance(cpu_temps, dict) else None
+    if cpu_sensors:
+        for sensor, d in sorted(cpu_sensors.items()):
+            L.append(fmt_sensor_temp(f"CPU temp {sensor}", d))
+    else:
+        L.append("| CPU temp | unavailable |")
     for key, label in (("sys_cpu_pct", "CPU % (system)"),
                        ("ram_used_gb", "RAM used (GB)"),
                        ("page_cache_gb", "page cache (GB)"),
@@ -4198,7 +4831,7 @@ def cmd_sample(args: argparse.Namespace) -> None:
     prober = None if args.lgtserver else NPUProber(args.container)
     source = f"llamagputop {args.lgtserver}" if args.lgtserver else (prober.backend or 'none')
     print(f"[llmbench] sampling for {args.seconds}s every {args.interval}s "
-          f"(accel: {source})")
+          f"(telemetry: {source})")
     if args.lgtserver and args.container:
         print("[llmbench] --container ignored for remote resource sampling")
     sampler = (RemoteResourceSampler(args.interval, args.lgtserver) if args.lgtserver
@@ -4212,10 +4845,8 @@ def cmd_sample(args: argparse.Namespace) -> None:
     accelerator = ("llamagputop" if args.lgtserver else
                    f"{prober.backend}" + (f" ({prober.container})" if prober.container else ""))
     agg = aggregate_resources(sampler.samples, accelerator)
-    if args.lgtserver:
-        agg["source"] = f"llamagputop {args.lgtserver}"
-        if sampler.errors:
-            agg["error"] = "; ".join(sampler.errors)
+    source = f"llamagputop {args.lgtserver}" if args.lgtserver else accelerator
+    _apply_resource_metadata(agg, sampler, prober, args.lgtserver or "", source)
     print(json.dumps(agg, indent=2))
 
 
@@ -4274,6 +4905,12 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--sample-interval", type=float, default=2.0)
     pr.add_argument("-lgts", "--lgtserver", type=lgt_address, default=None, metavar="SERVER:PORT",
                     help="sample model-host resources from a llamagputop HTTP wrapper")
+    pr.add_argument("-sbe", "--serving-backend", type=serving_backend,
+                    default=os.environ.get("LLMBENCH_SERVING_BACKEND"),
+                    metavar="NAME",
+                    help="explicit model-server execution backend for reporting "
+                         "(e.g. vulkan, hip, cuda, metal, cpu; default unset; "
+                         "env LLMBENCH_SERVING_BACKEND)")
     pr.add_argument("--no-warmup", dest="warmup", action="store_false",
                     default=True,
                     help="skip the unscored warmup task (default: run one)")
@@ -4347,6 +4984,15 @@ def comparison_warnings(runs: list[tuple[str, dict]]) -> list[str]:
         detail = ", ".join(f"run {i} ({lab}): {v}" for i, lab, v in recorded if v is not None)
         warnings.append(f"pi host version differs between runs ({detail}); "
                         "results may reflect the host upgrade, not the model")
+
+    serving = [(index, label, (run.get("config") or {}).get("serving_backend"))
+               for index, (label, run) in enumerate(runs, 1)]
+    serving_values = {v for _, _, v in serving if v}
+    if len(serving_values) > 1:
+        detail = ", ".join(
+            f"run {i} ({lab}): {v or 'unset'}" for i, lab, v in serving)
+        warnings.append(f"serving backend differs between runs ({detail}); "
+                        "results may reflect the server backend, not the model")
 
     def ids(run: dict) -> set[str]:
         return {r.get("task_id") or r["id"].split("#r", 1)[0] for r in run["tasks"]}
@@ -4495,6 +5141,7 @@ def cmd_run(args: argparse.Namespace) -> None:
         sample_interval=args.sample_interval,
         retries=args.retries, concurrency=args.concurrency,
         warmup=args.warmup, npu_container=args.npu_container, lgtserver=args.lgtserver,
+        serving_backend=args.serving_backend,
         dsh_api_key_env=args.dsh_api_key_env,
         codex_provider=args.codex_provider,
         pi_tools=args.pi_tools,

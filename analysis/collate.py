@@ -78,7 +78,12 @@ for p in runs:
             bump(res.setdefault("suite_proc_cpu_peak", {}), t["suite"], pcpu)
     # also all-chip mem peak per task (max chip) for whole-run resource table
     row["resources"] = res
-    row["host"] = {k: d.get("host", {}).get(k) for k in ("hostname", "arch", "cpu_cores", "ram_total_gb", "accelerator")}
+    host = d.get("host", {})
+    telemetry = host.get("telemetry") or host.get("accelerator")
+    row["serving_backend"] = c.get("serving_backend")
+    row["host"] = {k: host.get(k) for k in ("hostname", "arch", "cpu_cores", "ram_total_gb")}
+    row["host"]["telemetry"] = telemetry
+    row["host"]["accelerator"] = telemetry
     out["runs"].append(row)
 
 json.dump(out, open(os.path.join(BASE, "analysis.json"), "w"), indent=1)

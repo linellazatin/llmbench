@@ -1,8 +1,34 @@
 # llmbench
 
-Non-interactive benchmark harness for locally served models. Drives a model through a deterministic, offline task suite and records **quality** (pass/fail verdicts), **latency** (TTFT), **throughput** (tok/s), **token consumption**, and **resource usage** (accelerator HBM + core %, power, CPU, RAM, page cache, swap) — with both machine-readable (`run.json`) and human-readable (`report.md`) output.
+Non-interactive benchmark harness for locally served models. Drives a model through a deterministic, offline task suite and records **quality** (pass/fail verdicts), **latency** (TTFT), **throughput** (tok/s), **token consumption**, and **resource usage** (accelerator utilization and memory, per-sensor CPU/GPU temperatures, power where available, CPU, RAM, page cache, swap) — with both machine-readable (`run.json`) and human-readable (`report.md`) output.
 
-The Python harness uses only the standard library (Python 3.10+). Keep the bundled `tools/workflow/` directory alongside `llmbench.py` and `tools/pi_tools.ts` for the pi `tools` suite. The JavaScript workflow patch task also requires Node.js on PATH.
+The Python harness uses only the standard library (Python 3.10+). The detected telemetry collector is shown as `telemetry:` in reports; pass `-sbe vulkan` (or `--serving-backend vulkan`, or set `LLMBENCH_SERVING_BACKEND=vulkan`) to record the model-server backend separately. Keep the bundled `tools/workflow/` directory alongside `llmbench.py` and `tools/pi_tools.ts` for the pi `tools` suite. The JavaScript workflow patch task also requires Node.js on PATH.
+
+## Prerequisites and required tools
+
+No Python packages need to be installed; `pip` is not required. Use this matrix to install only the tooling for the capabilities you need:
+
+| Capability | Required installation / access |
+|---|---|
+| Core harness (`run`, `list`, `report`, `compare`, `sample`) | Python 3.10+ standard library; POSIX shell (`bash` for the example `run-all.sh`) and standard coreutils for task setup/verifiers |
+| Local Linux CPU/RAM/page-cache/swap telemetry | Linux `/proc` mounted and readable as the normal user (`/proc/stat`, `/proc/meminfo`) |
+| Native AMD GPU telemetry | Linux kernel `amdgpu` driver exposing `/sys/bus/pci/devices/<BDF>/` and hwmon (`gpu_busy_percent`, `mem_info_vram_*`, `temp*`, optional power); normal user read access. No sudo, ROCm Python bindings, PyTorch, or `pip` packages required |
+| CPU temperature telemetry | Linux hwmon `k10temp` exposing `Tctl`/`Tccd1` (verified on the reference host); normal user read access. If absent, the report says CPU temperature unavailable |
+| AMD SMI fallback | `rocm-smi` from the ROCm SMI package on `PATH` (used when native `amdgpu` sysfs baseline telemetry is unavailable) |
+| NVIDIA telemetry | `nvidia-smi` on `PATH` |
+| Ascend NPU telemetry | `docker` on `PATH` plus a reachable container exposing `npu-smi`; select it with `--npu-container NAME` or `LLMBENCH_NPU_CONTAINER=NAME` (host `npu-smi` is not used) |
+| Explicit remote telemetry | A running llamagputop HTTP wrapper on the model host and network access to its `host:port`; optional `curl` for manual `/health` and `/stats` checks. No local fallback occurs |
+| `api` backend | Any OpenAI-compatible HTTP endpoint (for example vLLM or `llama-server`); no local backend binary |
+| `pi` backend | `pi` on `PATH`; keep bundled `tools/pi_tools.ts` and `tools/workflow/` alongside `llmbench.py` |
+| `dsh` backend | `dsh` on `PATH` |
+| `codex` backend | `codex` on `PATH` |
+| `claude` backend | `claude` on `PATH`; `git` on `PATH` is used when available to resolve the project root |
+| `opencode` backend | Compatible OpenCode v2 `opencode` on `PATH` |
+| Coding/agentic/workflow suites | `python3` and standard shell utilities on `PATH`; Node.js on `PATH` for the JavaScript `workflow_patch` task; bundled `tools/workflow/` retained |
+| Development/tests | Python 3.10+ `unittest` (`python3 -m unittest discover -s tests`); no GPU/NPU hardware required for the unit suite |
+| Usage audit proxy / dsh correlation | `python3` only (`tools/usage_proxy.py`, `tools/dsh_usage_corr.py` are stdlib-only) |
+
+All telemetry is best-effort: missing tools, permissions, or sensors never fail a benchmark task or scoring, but they are recorded explicitly as unavailable/partial with warnings rather than fabricated zeros.
 
 ## Quick start
 
@@ -12,6 +38,8 @@ The Python harness uses only the standard library (Python 3.10+). Keep the bundl
 # works (vLLM, llama.cpp llama-server, Ollama /v1, cloud); the preflight
 # line tells you before the first task whether the endpoint is up and the
 # model is listed
+# optional: record the model-server execution backend separately with
+# -sbe vulkan (or LLMBENCH_SERVING_BACKEND=vulkan); it is never inferred
 python3 llmbench.py run --backend api --endpoint http://127.0.0.1:8000/v1 --model qwen3.8 --suites smoke
 
 # run suites through the agentic CLI backends instead
@@ -33,7 +61,7 @@ Each `run` writes to `results/<timestamp>_<model>_<backend>/`:
 | file | what |
 |---|---|
 | `run.json` | machine-readable results (schema v1): config, effective-workload/task fingerprints, host, per-task metrics, verdicts, resource aggregates, `metrics_legend`, run-level `elapsed_s` |
-| `report.md` | human-readable report (suite wall clock, scorecard, latency/throughput, per-chip resources, per-task table) |
+| `report.md` | human-readable report (suite wall clock, scorecard, latency/throughput, per-chip utilization/memory/power and per-sensor CPU/GPU temperature rows, per-task table); the host line labels the detected collector `telemetry:` and shows `serving backend:` only when explicitly configured |
 | `tasks/<id>.md` | per-task prompt, reasoning, response, verdict |
 | `tasks/<id>.samples.jsonl` | raw per-interval resource samples |
 
@@ -47,6 +75,8 @@ Each `run` writes to `results/<timestamp>_<model>_<backend>/`:
 | `claude` | ✅ | `claude -p --output-format stream-json --verbose` → `ANTHROPIC_BASE_URL` = endpoint minus `/v1`. **No bridge needed: vLLM ≥ 0.23 serves the Anthropic `/v1/messages` protocol natively** (verified non-streaming + streaming SSE incl. `thinking` blocks). Server-side tokens from the `result` event |
 | `pi` | ✅ | `pi --mode json --no-session --provider llmbench --model <m> --api-key <k>`; the per-run agent dir under the task scratch (`PI_CODING_AGENT_DIR`) holds a self-contained `models.json` provider (`baseUrl` from `--endpoint`, model, key) — `~/.pi/agent` is never touched, and a bare scratch dir triggers no trust prompt. **No trust/permission plumbing needed** (unlike claude): pi runs tools without per-call approval in one-shot mode. Server-side tokens from per-response `usage` events. `--pi-tools <list>` pins pi's toolset (isolation parity with the claude allowlist; default = pi's full toolset). `--pi-thinking <level>` sets pi's thinking level (parity knob; default = model default; on qwen-style vLLM models the level maps to `enable_thinking`: off disables, other levels force on), and thinking text is captured into the task `.md` Reasoning section (artifact parity with the api backend) |
 | `opencode` | ✅ | `opencode run --standalone --format json --auto --archived -m llmbench/<model>` with an in-memory provider configuration. Requires a compatible OpenCode v2 installation and an OpenAI-compatible endpoint. |
+
+`config.backend` is the **client adapter** (the table above), not the model-server execution backend. Record the server backend separately with `-sbe` / `--serving-backend` or `LLMBENCH_SERVING_BACKEND` when you need it in reports and comparisons.
 
 CLI backends run the model as a **full agent**: they get a working directory (the per-task scratch dir) plus shell/file tools, which is what the `agentic` suite exercises. The OpenCode backend requires independent live validation against the target endpoint.
 
@@ -80,6 +110,7 @@ Current task inventory (71 tasks total): `smoke` 3 · `reasoning` 8 · `spatial`
 | `--sample-interval` | float, seconds | `2.0` | resource-sampling cadence during each task |
 | `--no-warmup` | flag (no value) | warmup runs | skip the single unscored warmup call (one chat request on `api`; a first-pass smoke task on CLI backends) |
 | `--npu-container` | docker container name | `$LLMBENCH_NPU_CONTAINER`, else none | NPU state via `docker exec <c> npu-smi info` (NPU-in-container hosts) |
+| `-sbe`, `--serving-backend` | short lowercase token (e.g. `vulkan`, `hip`, `cuda`, `metal`, `cpu`) | `$LLMBENCH_SERVING_BACKEND`, else unset | explicit model-server execution backend recorded in `config.serving_backend` and shown in reports; never inferred from telemetry or the client backend |
 | `--out` | directory | `<script dir>/results` | run dirs are created under it |
 
 ### Other commands
@@ -87,13 +118,13 @@ Current task inventory (71 tasks total): `smoke` 3 · `reasoning` 8 · `spatial`
 | command | exact form | notes |
 |---|---|---|
 | `list` | `python3 llmbench.py list` | every suite/task with verifier and backend gates |
-| `sample` | `python3 llmbench.py sample [--seconds S] [--interval I] [--container C]` | standalone resource monitor (defaults: 10 s, 2.0 s, env container) |
+| `sample` | `python3 llmbench.py sample [--seconds S] [--interval I] [--container C] [--lgtserver HOST:PORT]` | standalone resource monitor (defaults: 10 s, 2.0 s, env container); prints source/status/coverage and per-sensor temperatures as JSON |
 | `report` | `python3 llmbench.py report <run_dir>` | re-render `report.md` from an existing `run.json` |
-| `compare` | `python3 llmbench.py compare <run_dir>... [--save FILE.md]` | side-by-side results with nonblocking workload mismatch/legacy warnings; `--save` preserves the warnings and table |
+| `compare` | `python3 llmbench.py compare <run_dir>... [--save FILE.md]` | side-by-side results with nonblocking workload mismatch/legacy warnings and a serving-backend mismatch warning when two runs explicitly specify different values; `--save` preserves the warnings and table |
 
 ### Workload identity and comparisons
 
-New runs record SHA-256 fingerprints for each task and the effective selected workload, plus a shared scoring revision. Fingerprints cover prompts, system instructions, tool schemas, setup files, verifier specifications, and task metadata; Python executable paths in test commands are normalized. Repeats, model names, endpoints, and sampling settings are not part of task identity. `compare` warns when observed task IDs differ, shared task definitions/scoring differ, or legacy fingerprints are unavailable. It never reconstructs historical fingerprints from today's source. Pi backend runs record the resolved pi executable and its version under `host.pi` in `run.json`. If `pi --version` fails, times out, or returns unreadable or invalid output, the benchmark continues with `host.pi.version` set to `null`. `compare` warns when a pi host version is unavailable or differs between compared pi runs, so a Pi upgrade can be told apart from a model change. Matching fingerprints do not establish identical model/server/sampling settings. Maintainers must bump `SCORING_REVISION` when shared verifier semantics change; task-definition changes are hashed automatically.
+New runs record SHA-256 fingerprints for each task and the effective selected workload, plus a shared scoring revision. The client adapter is `config.backend`; an explicit model-server execution backend can be recorded separately with `-sbe` / `--serving-backend` (or `LLMBENCH_SERVING_BACKEND`) as `config.serving_backend`, while host telemetry collection is recorded under `host.telemetry` (legacy `host.accelerator` retained for compatibility). `compare` warns when two runs explicitly specify differing serving backends; historic runs without the field do not trigger that warning. Fingerprints cover prompts, system instructions, tool schemas, setup files, verifier specifications, and task metadata; Python executable paths in test commands are normalized. Repeats, model names, endpoints, and sampling settings are not part of task identity. `compare` warns when observed task IDs differ, shared task definitions/scoring differ, or legacy fingerprints are unavailable. It never reconstructs historical fingerprints from today's source. Pi backend runs record the resolved pi executable and its version under `host.pi` in `run.json`. If `pi --version` fails, times out, or returns unreadable or invalid output, the benchmark continues with `host.pi.version` set to `null`. `compare` warns when a pi host version is unavailable or differs between compared pi runs, so a Pi upgrade can be told apart from a model change. Matching fingerprints do not establish identical model/server/sampling settings. Maintainers must bump `SCORING_REVISION` when shared verifier semantics change; task-definition changes are hashed automatically.
 
 ### Usage proxy — measuring true token cost for any backend
 
@@ -271,17 +302,27 @@ After any run: artifacts land in the run dir (see the table in Quick start), `re
 
 The `api` backend is the reference for pure server metrics; CLI numbers include harness overhead. **Run backends sequentially when they share one endpoint** (e.g. this host's single vLLM) — parallel runs contend on the NPU and corrupt each other's latency/throughput.
 
+- `resources` — host-wide samples at `--sample-interval`: per-chip utilization, memory used/total, power, and per-sensor CPU/GPU temperatures (`min`/`avg`/`peak` in °C with sample counts), plus system CPU/RAM/page-cache/swap and CLI process-tree CPU/RSS. Missing sensors are `null`/unavailable, never zero; see [Resource sampling](#resource-sampling).
+- `telemetry` / `serving_backend` — `host.telemetry` names the detected resource collector (`amdgpu_sysfs`, `nvidia_smi`, `rocm`, `llamagputop`, etc.), with legacy `host.accelerator` kept as a compatibility alias. `config.serving_backend` records the explicit model-server execution backend (`vulkan`, `hip`, `cuda`, etc.) from `-sbe` / `--serving-backend` or `LLMBENCH_SERVING_BACKEND`; it is unset unless supplied and is never inferred from telemetry or the client adapter.
+
 ## Resource sampling
 
 By default a background thread samples the local Linux host at `--sample-interval` (default 2 s) during each task. On non-Linux clients these local metrics may be unavailable:
 
-- **Accelerator** (auto-detected, in order): `nvidia-smi` → `rocm-smi` → `docker exec <container> npu-smi info` (this host: container `qwen3.8`; override with `--npu-container` or `LLMBENCH_NPU_CONTAINER`). Slow on NPU (~1.7 s/call), so NPU readings run in their own loop and the latest reading is attached to each fast /proc sample.
+- **Accelerator** (auto-detected, in order):
+  1. `amdgpu_sysfs`: native Linux `amdgpu` PCI sysfs/hwmon, keyed by physical PCI BDF (`0000:03:00.0`), not DRM card numbering. Collects GPU busy %, VRAM used/total, memory busy %, per-sensor temperatures (`edge`, `junction`, `mem`), and `power1_average`/`power1_input` when readable. No subprocess, sudo, or ROCm Python binding is needed.
+  2. `nvidia`: `nvidia-smi`.
+  3. `rocm`: corrected `rocm-smi --showbus --showuse --showmeminfo vram --showtemp --csv` fallback. It parses by header name, understands `cardN` IDs, converts bytes to MiB, maps edge/junction/memory temperatures, and treats `N/A` as null.
+  4. `ascend_npu`: `docker exec <container> npu-smi info` (this host: container `qwen3.8`; override with `--npu-container` or `LLMBENCH_NPU_CONTAINER`). Slow (~1.7 s/call), so NPU readings run in their own loop.
+- **CPU temperature**: Linux hwmon `k10temp` sensors `Tctl` and `Tccd1` (verified on `lines-ubuntu`), reported separately with no averaging across sensors. Missing CPU drivers/labels report CPU temperature unavailable.
 - **System**: CPU %, RAM used/total, page cache (Cached+SReclaimable), swap.
 - **Process tree** (CLI backends): CPU % and RSS of the CLI process and all its descendants — attached via `set_root(pid)` right after spawn, so the sample window covers the whole agent run.
 
-To sample a separate model host, run a [llamagputop HTTP wrapper](https://github.com/XscannedX/llamagputop/pull/1) on that host and select it explicitly with `llmbench run --lgtserver 192.168.1.106:4321 ...` or `llmbench sample -lgts 192.168.1.106:4321`. This is independent of `--endpoint`; the operator must verify the wrapper is on the intended host. Remote selection overrides local container settings and never falls back locally. Failures are nonfatal and reported; stale or duplicate snapshots are discarded. Snapshots are host-wide, may be shared by concurrent tasks, and are not per-request utilization. CPU, RAM, swap and each GPU's utilization, memory and available power are sampled; power may cover only some meters. MiB values are converted to GiB for resource summaries. Remote process-tree and Linux page-cache metrics remain unavailable; wrapper `cached` is reported separately as file cache without reclaimable memory.
+GPU snapshots carry their own monotonic timestamp and are not reused as fresh indefinitely: a reading older than `max(5 s, 3 × sample interval)` is marked stale and detached while CPU/RAM sampling continues. Missing accelerator/CPU temperature readings are unavailable, never zero; partial sensor/permission failures keep the fields and devices that did read. Local telemetry failures are recorded as `status` (`ok`/`partial`/`unavailable`/`disabled`), bounded `error`/`warnings`, `gpu_snapshots`, `last_gpu_success_at`, and `cpu_temperature_status` fields in the task `resources` block and standalone `sample` output. Telemetry errors never alter task pass/fail/error verdicts. All `amdgpu` devices are reported separately by BDF, including the integrated GPU; its VRAM aperture and `power1_input` sensor are not part of the discrete inference pool and may overlap CPU/package power domains. Power readings are sensor-domain measurements, not guaranteed whole-board or wall-plug power.
 
-Per-chip aggregates (avg/min/peak/p50/p95) land in each task's `resources` block. Run-wide remote summaries deduplicate snapshots across tasks; local summaries merge tasks using sample-weighted means and actual minima/peaks. Neither merges task percentiles. Re-rendering older runs uses task-level sample counts where per-metric counts are unavailable.
+To sample a separate model host, run a [llamagputop HTTP wrapper](https://github.com/XscannedX/llamagputop/pull/1) on that host and select it explicitly with `llmbench run --lgtserver 192.168.1.106:4321 ...` or `llmbench sample -lgts 192.168.1.106:4321`. This is independent of `--endpoint`; the operator must verify the wrapper is on the intended host. Remote selection overrides local container settings and never falls back locally. Failures are nonfatal and reported; stale or duplicate snapshots are discarded. Snapshots are host-wide, may be shared by concurrent tasks, and are not per-request utilization. CPU, RAM, swap and each GPU's utilization, memory and available power are sampled; power may cover only some meters. MiB values are converted to GiB for resource summaries. Remote process-tree and Linux page-cache metrics remain unavailable; wrapper `cached` is reported separately as file cache without reclaimable memory. Remote CPU/GPU temperature values are shown only if the wrapper exposes validated sensor fields; the current wrapper contract does not, so they are marked unavailable rather than inferred locally.
+
+`report.md` renders resources as mean/peak rows, including separate `min`, `avg`, and `peak` temperature rows in °C for every GPU sensor (`edge`, `junction`, `mem`) and every verified CPU sensor (`Tctl`, `Tccd1`) with valid sample counts. Missing sensors show `unavailable` (never `0 °C`). Per-sensor aggregates live under each chip's `temperatures_c` map and at run level under `cpu_temperatures_c`; legacy chip `temp_c` remains an edge-temperature compatibility alias. Per-chip aggregates (avg/min/peak/p50/p95) land in each task's `resources` block. Run-wide remote summaries deduplicate snapshots across tasks; local summaries merge tasks using sample-weighted means and actual minima/peaks. Neither merges task percentiles. Re-rendering older runs uses task-level sample counts where per-metric counts are unavailable, and historic runs without GPU samples continue to report GPU/temperature data unavailable without inventing values. The report host line separates `telemetry:` (the detected collector, also stored in `host.telemetry` and legacy `host.accelerator`) from optional `serving backend:` (`config.serving_backend`); historic runs render `telemetry:` from their stored legacy field. `compare` currently reports latency, throughput, tokens, and scores rather than resource rows.
 
 ## Suites
 
@@ -351,6 +392,8 @@ Practical consequence: **greedy (`--temperature 0`) measures reasoning plus ters
 - `--repeat N` — repeat every task N times. For each metric, a CI requires at least two complete repeats with the same task IDs, no task errors, and no missing metric values or duplicate task/repeat rows. Compute one mean per repeat, then a Student-t 95% half-width across those means (`totals.ci95_method=repeat-means-student-t`, `*_ci95`; `±` in summaries, reports, and comparisons). Degrees of freedom are conservatively capped at 30. The approximation assumes independent, approximately normal repeat means and measures fixed-workload repeatability, not accuracy uncertainty or variation between tasks. Missing intervals are `null`, including every single-repeat run. Legacy pooled-task intervals are not displayed as repeatability estimates; historical files remain unchanged.
 
 ## Notes / host facts
+
+- **Host and backend labels (0.6.0):** `host.telemetry` records the detected resource collector and `host.accelerator` remains a legacy compatibility alias; the report host line prints `telemetry: <source>`. `config.serving_backend` is an optional explicit model-server backend supplied with `-sbe NAME` / `--serving-backend NAME` or `$LLMBENCH_SERVING_BACKEND` (flag wins), normalized to a short lowercase token such as `vulkan`, `hip`, `cuda`, `metal`, or `cpu`. It is absent by default, never inferred, shown as `serving backend: NAME` only when set, and differences between two explicitly set values trigger a `compare` warning. Historic runs without the field still render and do not trigger that warning.
 
 - **Defaults (0.2.0):** `--temperature` is unset by default, so the api backend omits the parameter and the endpoint's own sampling config is what gets measured; the recorded pre-0.2.0 baselines in `results/` were all greedy (`temperature: 0.0` in their `run.json`). Re-run with `--temperature 0` for a directly comparable number, or treat the recorded `temperature` field as the split. Same release: `longctx/needle-128k` was resized (512k → 448k filler chars) so it fits a 128k-token window.
 - **Real-endpoint confirmation (2026-10-16, `results/local/20261016-233946_gpt-oss-20b_pi`):** 51/51 pass, 0 errors, every task one attempt, `temperature` omitted — served prompt tokens 7 364 / 27 894 / 95 847 for the three `longctx` tiers, so the resized heavy tier cost 95 847 prompt + 16 384 requested output = 112 231 tokens on that deployment (at that same measured density, the old 512k-char prompt would have cost ≈110k prompt tokens there — and 134 227 on the Qwen3.8 deployment, which is where the resize was actually needed)
