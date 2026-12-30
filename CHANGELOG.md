@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.6.0
+
+### Added
+
+- Native Linux `amdgpu` sysfs/hwmon resource collector keyed by physical PCI BDF, with `rocm-smi` as the corrected fallback. GPU utilization, VRAM used/total, memory busy, temperature sensors (`edge`, `junction`, `mem`), and available power are collected without extra Python packages, sudo, or ROCm bindings.
+- CPU thermal collection from verified hwmon `k10temp` labels (`Tctl`, `Tccd1`), kept separate per sensor.
+- Per-sensor CPU and GPU temperature reporting in `run.json`, `report.md`, and standalone `sample` output: each hardware sensor has its own `min`, `avg`, and `peak`/max in °C with valid sample counts. Missing sensors show explicit unavailable status instead of zero.
+- Explicit local telemetry metadata: collector `source`, `status` (`ok`/`partial`/`unavailable`/`disabled`), bounded errors/warnings, successful GPU snapshot count, last-success timestamp, per-metric sample counts, and CPU temperature status.
+- Complete `README.md` prerequisite/tool installation matrix covering core harness, all backends, Linux/AMD/NVIDIA/Ascend telemetry, CPU thermal sensors, remote wrapper, workflow/Node.js requirements, and development tests.
+- Added explicit `-sbe` / `--serving-backend` (or `LLMBENCH_SERVING_BACKEND`) for the model-server execution backend (`vulkan`, `hip`, `cuda`, etc.). It is stored as `config.serving_backend`, shown in reports when set, and `compare` warns when two runs explicitly specify differing values; it is never inferred from telemetry or the client backend.
+
+### Fixed
+
+- Corrected the broken `rocm-smi` CSV parser on AMD hosts: accepts `cardN` device IDs, maps columns by header name, includes `--showbus`/`--showtemp`, converts memory bytes to MiB, reads used/total VRAM in the correct order, validates values, treats `N/A`/blank as null, checks nonzero exits/timeouts, and reports diagnostics instead of silently returning `None`.
+- Local accelerator report rows now use the real device kind (`GPU`/`NPU`/`Accelerator`) instead of labeling all non-remote accelerators as NPU.
+- The report host line now labels the detected sampler as `telemetry:` instead of `accel:`; new runs record `host.telemetry` while `host.accelerator` remains as a legacy compatibility alias and historic runs still render.
+- GPU snapshot reuse is bounded by freshness; stale readings are not attached indefinitely while CPU/RAM sampling continues.
+
+### Changed
+
+- Resource aggregation preserves per-device total memory (`mem_total_gb`), `temperatures_c` per sensor with sample counts, host-level `cpu_temperatures_c`, and per-field sample counts through run-level merging. Additive fields remain compatible with historic runs; historical artifacts are unchanged and cannot be retroactively populated with GPU measurements.
+- `metrics_legend` documents resource temperature fields, units, and unavailable-value semantics.
+
 ## 0.5.1
 
 ### Added
