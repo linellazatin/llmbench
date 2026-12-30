@@ -6,6 +6,8 @@
 # 0.2.0 (the harness default is now "omit the parameter" = endpoint's own value).
 # LLMBENCH_CONTEXT_TOKENS (or --context-tokens) gates the heavy longctx tiers to
 # the served window; 0 = declare nothing and send everything.
+# LLMBENCH_SERVING_BACKEND (or -sbe) records the model-server backend separately
+# from the detected host telemetry collector; it is optional and never inferred.
 cd /root/workspace/lines/proj/llmbench || exit 1
 SUITES="smoke,reasoning,spatial,ifeval,coding,tools,agentic,mullang,longctx,workflow_decision,workflow_patch"
 CTX="${LLMBENCH_CONTEXT_TOKENS:-0}"
